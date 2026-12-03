@@ -1,0 +1,22 @@
+SUPERADMIN
+
+DASHBOARD
+- Remove add new account and user on dashboard
+
+CUSTOMER
+- Adding/ editing a customer should include Cust No, CustName, Address and Payment Terms
+- Payterms aren't visible on data table
+
+PRODUCTS
+- Adding/ editing product should only have ProdCode, Description and Unit (measure)
+
+HUMAN RESOURCES
+Employees Page
+- EMPLOYEE (adding history)
+- "Error: Could not find the 'department_id' column of 'job_history' in the schema cache"
+
+SALES
+- Data table doesn't show employee when changes are made.
+
+USER MANAGEMENT
+- When editing SPADMIN, ADMIN AND USER just add FNAME, LNAME AND EMAIL.
