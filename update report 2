@@ -1,0 +1,14 @@
+USER
+
+DASHBOARD
+- Add reports and human resources to quick action 
+
+PRODUCT
+- When editing a product, remove SKU and Category section
+
+SALES
+- Save Changes aren't applied after changing them in Detail therefore (employee) is not displayed on the data table.
+- Remove unit price when adding a new line in detail in each customer 
+
+REPORTS
+- Remove top customers, top products, active employee, all employees and employee job history.
