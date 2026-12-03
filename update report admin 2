@@ -1,0 +1,24 @@
+ADMIN
+
+CUSTOMER
+- Adding/ editing a customer should include Cust No, CustName, Address and Payment Terms ONLY
+- No data in Pay terms 
+
+PRODUCTS
+- When adding a product remove SKU, Category, Eff date, unit price section. 
+- Put the eff date and unit price on PRICES when checking the price for each product
+- Adding/ editing a product should only include prodcode, description, and unit (measure)
+
+HUMAN RESOURCE
+EMPLOYEE (adding history)
+- Error: Could not find the 'department_id' column of 'job_history' in the schema cache
+
+SALES
+- Delete button in sales is not working on the data table
+
+REPORTS
+- Employee is not shown in Top Sales page
+
+USER MANAGEMENT
+- Adding user should only have FNAME, LNAME, EMAIL, ROLE AND STATUS
+- just add FNAME,LNAME, EMAIL when editing a user in admin
