@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Customers — Hope, Inc.</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="styles.css" /> <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body data-page="customers">
+  <aside class="sidebar"></aside>
+  <div class="main-wrapper">
+    <header class="topbar">
+      <div class="flex items-center gap-2"><span>Workspace</span><span>/</span><strong id="topbar-breadcrumb">Customers</strong></div>
+      <div class="flex items-center gap-3"><span>🔒 Internal workspace</span><select id="role-switcher" class="badge-count"><option value="Admin">Administration</option><option value="Superadmin">Superadmin</option><option value="User">User</option></select></div>
+    </header>
+    <main class="content-area">
+      <div class="flex items-start justify-between mb-5">
+        <div><div class="eyebrow">WORKSPACE / SUPPORTING STATE</div><h1 class="page-title">Customers</h1><p class="page-subtitle">Manage customer details and restore deleted customer records.</p></div>
+        <a id="btn-cust-add-new" href="customer-details.html" class="btn-primary">+ Add New</a>
+      </div>
+      <div class="tab-bar">
+        <button id="tab-cust-active" class="tab-btn active">Active (0)</button>
+        <button id="tab-cust-deleted" class="tab-btn">Deleted (0)</button>
+      </div>
+      <div class="erp-table-wrap mb-5">
+        <div class="erp-table-toolbar">
+          <div class="flex items-center gap-2"><span id="cust-table-title" class="text-sm font-bold">Active customers</span><span id="cust-count-badge" class="badge-count">0 records</span></div>
+          <div class="flex items-center gap-2">
+            <input type="text" id="cust-search" placeholder="Search records" class="form-input" style="padding:6px 12px; width:210px; font-size:12px;" />
+            <a id="btn-cust-edit" href="customer-details.html" class="btn-secondary text-xs">✎ Edit</a>
+            <button id="btn-cust-delete" class="btn-secondary text-xs" disabled>🗑️ Delete</button>
+            <button id="btn-cust-restore" class="btn-secondary text-xs" style="display:none;" disabled>↺ Restore</button>
+          </div>
+        </div>
+        <table class="erp-table">
+          <thead><tr><th style="width:36px;"><input type="checkbox" /></th><th>Customer ID</th><th>Customer name</th><th>Email address</th><th>Phone number</th><th id="cust-last-col">Status</th></tr></thead>
+          <tbody id="cust-tbody"></tbody>
+        </table>
+        <div class="table-footer">
+          <div id="cust-footer-count">0 records</div>
+          <div class="flex items-center gap-2"><span id="cust-page-info">No pages</span><button id="cust-prev" class="page-nav-btn" disabled>‹</button><button id="cust-next" class="page-nav-btn" disabled>›</button></div>
+        </div>
+      </div>
+      <div id="deleted-callout" class="callout-banner" style="display:none;">
+        <span>🗑️</span><div><div class="font-semibold">Deleted does not mean lost</div><div>Restoring a record returns it to the Active list with its saved details intact.</div></div>
+      </div>
+    </main>
+    <footer class="footer-bar"><div><span class="org-name-display">Hope, Inc.</span> · ERP Management System</div><div>Manual entry · No preloaded records</div></footer>
+  </div>
+  <div id="modal-root"></div>
+  <script src="app.js"></script>
+</body>
+</html>
