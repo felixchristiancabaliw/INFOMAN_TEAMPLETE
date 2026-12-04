@@ -1,0 +1,5 @@
+CUSTOMER 
+- Saved, but your database has no column "cust_no" yet. Run supabase_updates.sql to store it.
+
+PRODUCT
+- Adding a price in product shows "Error: invalid input syntax for type uuid: "Lenyen Paragas"
