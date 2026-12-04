@@ -1,0 +1,35 @@
+WITH hope_sales_map(tr_num, emp_first, emp_last) AS (
+  VALUES
+    (1,'Don','King'),(2,'Don','King'),(3,'Maggie','Zulueta'),(4,'Nelia','Celestino'),(5,'Nehemiah','Esperanza'),
+    (6,'Don','King'),(7,'Maggie','Zulueta'),(8,'Chelie','Manchester'),(9,'Chelie','Manchester'),(10,'Chelie','Manchester'),
+    (11,'Don','King'),(12,'Nelia','Celestino'),(13,'Ivy','Macapagal'),(14,'Chelie','Manchester'),(15,'Ivy','Macapagal'),
+    (16,'Ernest','Blanche'),(17,'Don','King'),(18,'Chelie','Manchester'),(19,'Nehemiah','Esperanza'),(20,'Chelie','Manchester'),
+    (21,'Ernest','Blanche'),(22,'Chelie','Manchester'),(23,'Ernest','Blanche'),(24,'Ernest','Blanche'),(25,'Ivy','Macapagal'),
+    (26,'Chelie','Manchester'),(27,'Don','King'),(28,'Chelie','Manchester'),(29,'Maggie','Zulueta'),(30,'Ivy','Macapagal'),
+    (31,'Nehemiah','Esperanza'),(32,'Nehemiah','Esperanza'),(33,'Ivy','Macapagal'),(34,'Ernest','Blanche'),(35,'Ernest','Blanche'),
+    (36,'Nehemiah','Esperanza'),(37,'Chelie','Manchester'),(38,'Don','King'),(39,'Maggie','Zulueta'),(40,'Nehemiah','Esperanza'),
+    (41,'Ivy','Macapagal'),(42,'Don','King'),(43,'Nehemiah','Esperanza'),(44,'Ernest','Blanche'),(45,'Ernest','Blanche'),
+    (46,'Nehemiah','Esperanza'),(47,'Ivy','Macapagal'),(48,'Don','King'),(49,'Chelie','Manchester'),(50,'Don','King'),
+    (51,'Chelie','Manchester'),(52,'Fergie','Baltimore'),(53,'Fergie','Baltimore'),(54,'Fergie','Baltimore'),(55,'Veronica','Jones'),
+    (56,'Ursula','Travis'),(57,'Ursula','Travis'),(58,'Ernest','Blanche'),(59,'Nehemiah','Esperanza'),(60,'Don','King'),
+    (61,'Ernest','Blanche'),(62,'Ernest','Blanche'),(63,'Chelie','Manchester'),(64,'Sylvia','Orleans'),(65,'Alice','Sy'),
+    (66,'Girlie','De Leon'),(67,'Albert','Grant'),(68,'Alice','Sy'),(69,'Alice','Sy'),(70,'Alice','Sy'),
+    (71,'Alice','Sy'),(72,'Alice','Sy'),(73,'Chelie','Manchester'),(74,'Don','King'),(75,'Nelia','Celestino'),
+    (76,'Alice','Sy'),(77,'Alice','Sy'),(78,'Ursula','Travis'),(79,'Ursula','Travis'),(80,'Albert','Grant'),
+    (81,'Ivy','Macapagal'),(82,'Ernest','Blanche'),(83,'Fergie','Baltimore'),(84,'Fergie','Baltimore'),(85,'Nehemiah','Esperanza'),
+    (86,'Nehemiah','Esperanza'),(87,'Ivy','Macapagal'),(88,'Don','King'),(89,'Chelie','Manchester'),(90,'Fergie','Baltimore'),
+    (91,'Veronica','Jones'),(92,'Veronica','Jones'),(93,'Ursula','Travis'),(94,'Fergie','Baltimore'),(95,'Ernest','Blanche'),
+    (96,'Nehemiah','Esperanza'),(97,'Nehemiah','Esperanza'),(98,'Chelie','Manchester'),(99,'Sylvia','Orleans'),(100,'Sylvia','Orleans'),
+    (101,'Alice','Sy'),(102,'Albert','Grant'),(103,'Sylvia','Orleans'),(104,'Don','King'),(105,'Ivy','Macapagal'),
+    (106,'Nehemiah','Esperanza'),(107,'Ernest','Blanche'),(108,'Ivy','Macapagal'),(109,'Ivy','Macapagal'),(110,'Ivy','Macapagal'),
+    (111,'Ivy','Macapagal'),(112,'Ivy','Macapagal'),(113,'Alice','Sy'),(114,'Alice','Sy'),(115,'Alice','Sy'),
+    (116,'Alice','Sy'),(117,'Alice','Sy'),(118,'Alice','Sy'),(119,'Albert','Grant'),(120,'Ursula','Travis'),
+    (121,'Fergie','Baltimore'),(122,'Ivy','Macapagal'),(123,'Nehemiah','Esperanza'),(124,'Nelia','Celestino')
+)
+UPDATE public.sales s
+SET employee_id = e.id
+FROM hope_sales_map m
+JOIN public.employees e
+  ON LOWER(e.first_name) = LOWER(m.emp_first)
+ AND LOWER(e.last_name) = LOWER(m.emp_last)
+WHERE s.id::text LIKE '%-' || LPAD(m.tr_num::text, 12, '0');
