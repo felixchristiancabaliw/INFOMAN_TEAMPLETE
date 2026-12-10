@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>User Dashboard — Hope, Inc.</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body data-page="user-dashboard">
+  <aside class="sidebar"></aside>
+  <div class="main-wrapper">
+    <header class="topbar">
+      <div class="flex items-center gap-2"><span>Workspace</span><span>/</span><strong id="topbar-breadcrumb">User Dashboard</strong></div>
+      <div class="flex items-center gap-3">
+        <span>🔒 Assigned workspace</span>
+        <span id="user-role-badge" class="badge-count">User</span>
+      </div>
+    </header>
+    <main class="content-area">
+      <div class="rounded-xl p-6 mb-5 text-white" style="background:var(--accent-green);">
+        <h1 id="user-dash-heading" class="text-2xl font-bold mb-1">Welcome back!</h1>
+        <p class="text-sm" style="opacity:0.85;">You have access to the core modules assigned to you. Contact an Admin for elevated permissions.</p>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-5">
+        <a href="customers.html" class="stat-card no-underline text-inherit">
+          <div class="text-xs" style="color:var(--text-secondary);">Total Customers</div>
+          <div class="mt-3"><span id="u-kpi-customers" class="text-3xl font-bold">0</span></div>
+          <div class="text-[11px] mt-2" style="color:var(--text-muted);">Active customers</div>
+        </a>
+        <a href="products.html" class="stat-card no-underline text-inherit">
+          <div class="text-xs" style="color:var(--text-secondary);">Products</div>
+          <div class="mt-3"><span id="u-kpi-products" class="text-3xl font-bold">0</span></div>
+          <div class="text-[11px] mt-2" style="color:var(--text-muted);">Active products</div>
+        </a>
+        <a href="sales.html" class="stat-card no-underline text-inherit">
+          <div class="text-xs" style="color:var(--text-secondary);">Open Orders</div>
+          <div class="mt-3"><span id="u-kpi-orders" class="text-3xl font-bold">0</span></div>
+          <div class="text-[11px] mt-2" style="color:var(--text-muted);">With unpaid balance</div>
+        </a>
+        <a href="sales.html" class="stat-card no-underline text-inherit">
+          <div class="text-xs" style="color:var(--text-secondary);">Revenues</div>
+          <div class="mt-3"><span id="u-kpi-revenue" class="text-3xl font-bold">₱0.00</span></div>
+          <div class="text-[11px] mt-2" style="color:var(--text-muted);">Total of active sales</div>
+        </a>
+      </div>
+
+      <div class="panel">
+        <h2 class="text-base font-bold mb-3">Quick Actions</h2>
+        <div id="uq-actions" class="flex gap-2 flex-wrap"></div>
+      </div>
+    </main>
+    <footer class="footer-bar"><div><span class="org-name-display">Hope, Inc.</span> · ERP Management System</div><div>User Workspace · Role-Restricted</div></footer>
+  </div>
+  <div id="modal-root"></div>
+  <script src="app.js"></script>
+</body>
+</html>
