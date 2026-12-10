@@ -1,0 +1,19 @@
+DASHBOARD 
+- should have a "Welcome Back [name]" 
+- Remove (if want to be identical to the example of Prof,Esperanza) " Manage all modules, Accounts and Access, and System Settings" 
+on the dashboard.
+
+It should only be left with - (see image)
+
+HUMAN RESOURCES 
+Employee page
+- remove (Active and Inactive action when adding and editing employee)
+
+Job page
+- Editing job should only have Job code and Job description
+- remove (Active and Inactive action when adding and editing job)
+
+Departments
+- Remove Description and Status
+
+DELETE SYSTEM SETTINGS ON SPADMIN ACCT
