@@ -1,0 +1,12 @@
+-- 1. Restore pay_terms sa customers table
+ALTER TABLE public.customers
+ADD COLUMN IF NOT EXISTS pay_terms text;
+
+UPDATE public.customers
+SET pay_terms = TRIM(REPLACE(notes, 'Payment Term:', ''))
+WHERE notes LIKE 'Payment Term:%'
+  AND (pay_terms IS NULL OR pay_terms = '');
+
+-- 2. Idagdag ang employee_id column sa sales table
+ALTER TABLE public.sales
+ADD COLUMN IF NOT EXISTS employee_id uuid REFERENCES public.employees(id) ON DELETE SET NULL;

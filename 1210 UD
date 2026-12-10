@@ -1,0 +1,6 @@
+DASHBOARD 
+- should have a "Welcome back, [name]" on dashboard 
+
+SALES
+- Shouldn't be able to save same product sale when already added to the line.
+
