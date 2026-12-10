@@ -49,20 +49,12 @@ TEAMPLETE/
 └── supabase_updates.sql   # database columns the app needs
 ```
 
-## Getting started
-
-1. **Create a Supabase project** and the tables the app reads: `customers`, `products`, `price_history`, `employees`, `jobs`, `departments`, `job_history`, `sales`, `sale_items`, `payments` and `user_profiles`.
-2. **Add the extra columns** the app uses: open the Supabase **SQL Editor**, paste `supabase_updates.sql` and run it. It is safe to run more than once.
-3. **Set your keys** at the top of `app.js`:
-   ```js
-   const SUPABASE_URL = "https://YOUR-PROJECT.supabase.co";
-   const SUPABASE_ANON_KEY = "YOUR-ANON-KEY";
-   ```
-4. **Create the first Superadmin**: register an account, then set its `role` to `Superadmin` in the `user_profiles` table.
-5. **Run it** by serving the folder with any static server, for example the VS Code *Live Server* extension, and open `login.html`.
-
 ## Security note
 Roles and rights are enforced in the browser: they hide buttons and block pages. They do **not** replace server-side protection. Before using this with real data, add Supabase **Row Level Security** policies that apply the same rules, for example Users can only change the tables they were granted, Admins cannot modify Admin or Superadmin accounts, and only Superadmins can change roles.
 
-## Authors
-Add your team or course details here.
+## Teamplete
+- Arceo, Aeyouline Margaret DJ.
+- Baula, Caedy Johaera S.
+- Cabaliw, Felix Christian F.
+- Paragas, Lenyen A.
+- Somera, Veniz M.
