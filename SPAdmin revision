@@ -1,0 +1,6 @@
+SUPERADMIN
+
+PRODUCT
+- Adding a price in product shows Error: invalid input syntax for type uuid: "Veniz Somera"
+
+! There is no System Settings page in SPAdmin but if you want you can just leave it ! >-<
