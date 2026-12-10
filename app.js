@@ -5,6 +5,587 @@ const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE
 const SETTINGS_KEY = 'hope_erp_settings_v2';
 const PAGE_SIZE = 5;
 
+// ---------- Shared helpers for the Admin / Superadmin registers ----------
+function makeStamp(row, deleted) {
+  if (!row || (!row.created_at && !row.updated_at)) return null;
+  const edited = row.updated_at && row.created_at && row.updated_at !== row.created_at;
+  const action = deleted ? 'DELETED' : edited ? 'EDITED' : 'CREATED';
+  const by = (deleted || edited)
+    ? (row.updated_by || row.changed_by || row.created_by || 'system')
+    : (row.created_by || row.changed_by || 'system');
+  return { action, by, time: formatStampTimestamp(row.updated_at || row.created_at) };
+}
+
+async function touchStamp(table, ids) {
+  try {
+    await sb.from(table).update({
+      updated_by: db.userProfile?.display_name || db.currentRole,
+      updated_at: new Date().toISOString()
+    }).in('id', Array.isArray(ids) ? ids : [ids]);
+  } catch (e) { /* stamp columns are optional */ }
+}
+
+function ensureRegStyle() {
+  if (document.getElementById('hope-reg-style')) return;
+  const st = document.createElement('style');
+  st.id = 'hope-reg-style';
+  st.textContent = `
+    .reg-pills{display:inline-flex;gap:2px;padding:3px;border-radius:10px;background:var(--accent-beige,#eee7d7);border:1px solid var(--border-color,#e4decb);}
+    .reg-pill{padding:5px 12px;font-size:12px;border-radius:8px;border:1px solid transparent;background:transparent;cursor:pointer;color:var(--text-secondary,#686459);font-weight:500;font-family:inherit;}
+    .reg-pill.active{background:#fff;border-color:var(--border-color,#e4decb);color:var(--text-primary,#1f241f);font-weight:600;}
+    .reg-badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;}
+    .reg-badge.on{background:#e3efe3;color:#2b5434;}
+    .reg-badge.off{background:#f8dcd8;color:#a32a20;}
+    .reg-stamp{font-size:10px;color:var(--text-muted,#938e81);text-transform:uppercase;line-height:1.4;max-width:190px;}
+    tr.reg-row-off td{background:#f7ece3;}
+    .reg-link{color:inherit;text-decoration:none;font-weight:700;}
+    .reg-link:hover{text-decoration:underline;}
+  `;
+  document.head.appendChild(st);
+}
+
+function statusBadge(state) {
+  const on = state === 'Active';
+  return `<span class="reg-badge ${on ? 'on' : 'off'}">${on ? 'Active' : 'Inactive'}</span>`;
+}
+
+function stampCell(st) {
+  if (!st) return '<span style="color:var(--text-muted);">—</span>';
+  return `<div class="reg-stamp">${esc(st.action)} ${esc(st.by)} ${esc(st.time)}</div>`;
+}
+
+function pillsHtml(items, activeKey, attr) {
+  return `<div class="reg-pills">${items.map(i => `<button type="button" class="reg-pill ${activeKey === i.key ? 'active' : ''}" ${attr}="${esc(i.key)}">${esc(i.label)}</button>`).join('')}</div>`;
+}
+
+// One reusable register (table + Active/Inactive/All + search + add button + row actions)
+function createRegister(cfg) {
+  ensureRegStyle();
+  const simple = !!cfg.simple;
+  const st = { filter: cfg.initialFilter || 'Active', page: 1, q: '' };
+  const norm = (item) => (cfg.status(item) === 'Active' ? 'Active' : 'Inactive');
+
+  function render() {
+    const root = cfg.root;
+    const all = cfg.items();
+    const act = all.filter(i => norm(i) === 'Active').length;
+    const counts = { Active: act, Inactive: all.length - act, All: all.length };
+    const q = st.q.trim().toLowerCase();
+    const list = all.filter(i => (simple || st.filter === 'All' || norm(i) === st.filter) && (!q || cfg.searchText(i).toLowerCase().includes(q)));
+    const pg = paginate(list, st.page);
+    st.page = pg.currentPage;
+    const hadFocus = document.activeElement && document.activeElement.id === 'reg-search';
+    const caret = hadFocus ? document.activeElement.selectionStart : 0;
+    const showStatus = !simple && cfg.showStatus !== false;
+    const showStamp = !simple && cfg.showStamp !== false;
+    const colSpan = cfg.columns.length + (showStatus ? 1 : 0) + (showStamp ? 1 : 0) + 1;
+    const top = typeof cfg.topHtml === 'function' ? cfg.topHtml() : (cfg.topHtml || '');
+
+    root.innerHTML = `
+      ${top}
+      <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
+        <h1 class="page-title" style="margin:0; font-size:22px;">${esc(cfg.title)}</h1>
+        <div class="flex items-center gap-2 flex-wrap">
+          ${simple ? '' : pillsHtml(['Active', 'Inactive', 'All'].map(f => ({ key: f, label: `${f} (${counts[f]})` })), st.filter, 'data-filter')}
+          <input type="text" id="reg-search" value="${esc(st.q)}" placeholder="${esc(cfg.searchPlaceholder || 'Search...')}" class="form-input" style="padding:6px 12px; width:210px; font-size:12px;" />
+          ${cfg.canAdd === false ? '' : `<button type="button" id="reg-add" class="btn-primary">${esc(cfg.addLabel)}</button>`}
+        </div>
+      </div>
+      <div class="erp-table-wrap">
+        <div class="overflow-x-auto">
+          <table class="erp-table">
+            <thead><tr>${cfg.columns.map(c => `<th>${esc(c)}</th>`).join('')}${showStatus ? '<th>STATUS</th>' : ''}${showStamp ? '<th>STAMP</th>' : ''}<th>ACTIONS</th></tr></thead>
+            <tbody>
+              ${pg.slice.length === 0
+                ? `<tr><td colspan="${colSpan}"><div class="empty-state-box"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No records found.</div></div></td></tr>`
+                : pg.slice.map(item => {
+                    const state = norm(item);
+                    const acts = cfg.actions(item, state);
+                    return `<tr class="${state === 'Inactive' ? 'reg-row-off' : ''}">
+                      ${cfg.cells(item).map(c => `<td>${c}</td>`).join('')}
+                      ${showStatus ? `<td>${statusBadge(state)}</td>` : ''}${showStamp ? `<td>${stampCell(cfg.stamp ? cfg.stamp(item) : null)}</td>` : ''}
+                      <td><div class="flex items-center gap-1.5 flex-wrap">${acts.map(a => `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-act="${a.act}" data-id="${esc(cfg.id(item))}">${esc(a.label)}</button>`).join('')}</div></td>
+                    </tr>`;
+                  }).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="table-footer">
+          <div>${list.length} records</div>
+          <div class="flex items-center gap-2"><span>${list.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`}</span><button type="button" id="reg-prev" class="page-nav-btn" ${pg.currentPage <= 1 ? 'disabled' : ''}>‹</button><button type="button" id="reg-next" class="page-nav-btn" ${pg.currentPage >= pg.totalPages ? 'disabled' : ''}>›</button></div>
+        </div>
+      </div>`;
+
+    root.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => { st.filter = b.dataset.filter; st.page = 1; render(); });
+    const si = root.querySelector('#reg-search');
+    si.oninput = () => { st.q = si.value; st.page = 1; render(); };
+    if (hadFocus) { si.focus(); try { si.setSelectionRange(caret, caret); } catch (e) {} }
+    const add = root.querySelector('#reg-add');
+    if (add) add.onclick = () => cfg.onAdd();
+    root.querySelectorAll('[data-act]').forEach(b => b.onclick = () => cfg.onAction(b.dataset.act, b.dataset.id));
+    root.querySelector('#reg-prev').onclick = () => { st.page--; render(); };
+    root.querySelector('#reg-next').onclick = () => { st.page++; render(); };
+    if (cfg.bindTop) cfg.bindTop(root);
+  }
+
+  return { render, state: st };
+}
+
+// ---------- Rights helpers (module switch + per-action rights) ----------
+function moduleOn(perms, groupKey) {
+  const g = perms && perms[groupKey];
+  if (!g || typeof g !== 'object') return null;
+  if (typeof g._enabled === 'boolean') return g._enabled;
+  return Object.entries(g).some(([k, v]) => k !== '_enabled' && v === true);
+}
+
+function userCan(groupKey, label) {
+  const perms = db.userProfile?.permissions;
+  const configured = perms && typeof perms === 'object' && Object.keys(perms).length > 0;
+  if (!configured) return true;
+  // Reports stay open until an Admin saves this module with the new Rights dialog (it adds the _enabled flag).
+  if (groupKey === 'reports_mgmt' && typeof perms.reports_mgmt?._enabled !== 'boolean') return true;
+  if (moduleOn(perms, groupKey) === false) return false;
+  return Boolean(perms[groupKey]?.[label]);
+}
+
+// ---------- Minimal PDF writer (no libraries) for "Save as PDF" ----------
+function buildReportPdf({ title, subtitle, columns, rows, weights }) {
+  const clean = (v) => String(v ?? '')
+    .replace(/₱/g, 'PHP ').replace(/[—–]/g, '-').replace(/[^\x20-\x7e]/g, '?')
+    .replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const landscape = columns.length > 6;
+  const W = landscape ? 792 : 612, H = landscape ? 612 : 792, M = 40;
+  const usable = W - 2 * M;
+  const wts = weights && weights.length === columns.length ? weights : columns.map(() => 1);
+  const wsum = wts.reduce((a, b) => a + b, 0);
+  const colW = wts.map(w => (w / wsum) * usable);
+  const colX = colW.map((_, i) => M + colW.slice(0, i).reduce((a, b) => a + b, 0));
+  const fit = (txt, width, size) => {
+    const max = Math.max(3, Math.floor(width / (size * 0.52)) - 1);
+    const t = String(txt ?? '');
+    return t.length > max ? t.slice(0, max - 1) + '...' : t;
+  };
+  const rowH = 18, headerTop = 96, bottom = 50;
+  const perPage = Math.max(1, Math.floor((H - headerTop - bottom) / rowH));
+  const chunks = [];
+  for (let i = 0; i < rows.length; i += perPage) chunks.push(rows.slice(i, i + perPage));
+  if (!chunks.length) chunks.push([]);
+  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+
+  const pageStreams = chunks.map((chunk, pi) => {
+    let c = '';
+    c += `BT /F2 16 Tf ${M} ${H - 50} Td (${clean(title)}) Tj ET\n`;
+    c += `BT /F1 9 Tf 0.4 0.4 0.4 rg ${M} ${H - 66} Td (${clean(subtitle)}) Tj ET\n0 0 0 rg\n`;
+    c += `0.92 0.9 0.84 rg ${M} ${H - headerTop - 4} ${usable} ${rowH} re f\n0 0 0 rg\n`;
+    columns.forEach((col, i) => { c += `BT /F2 8 Tf ${colX[i] + 4} ${H - headerTop} Td (${clean(fit(col, colW[i], 8))}) Tj ET\n`; });
+    chunk.forEach((row, ri) => {
+      const y = H - headerTop - (ri + 1) * rowH;
+      c += `0.85 0.85 0.85 RG ${M} ${y - 4} m ${M + usable} ${y - 4} l S\n0 0 0 RG\n`;
+      row.forEach((cell, i) => { c += `BT /F1 9 Tf ${colX[i] + 4} ${y} Td (${clean(fit(cell, colW[i], 9))}) Tj ET\n`; });
+    });
+    c += `BT /F1 8 Tf 0.4 0.4 0.4 rg ${M} 28 Td (Hope, Inc. ERP - generated ${stamp}) Tj ET\n`;
+    c += `BT /F1 8 Tf ${W - M - 60} 28 Td (Page ${pi + 1} of ${chunks.length}) Tj ET\n`;
+    return c;
+  });
+
+  const objs = [];
+  objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  const kids = pageStreams.map((_, i) => `${6 + 2 * i} 0 R`).join(' ');
+  objs[2] = `<< /Type /Pages /Kids [${kids}] /Count ${pageStreams.length} >>`;
+  objs[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+  objs[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+  pageStreams.forEach((s, i) => {
+    objs[5 + 2 * i] = `<< /Length ${s.length} >>\nstream\n${s}endstream`;
+    objs[6 + 2 * i] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${5 + 2 * i} 0 R >>`;
+  });
+  let pdf = '%PDF-1.4\n';
+  const offsets = [];
+  for (let i = 1; i < objs.length; i++) {
+    offsets[i] = pdf.length;
+    pdf += `${i} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objs.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new Blob([pdf], { type: 'application/pdf' });
+}
+
+// ---------- User Management (shared by the page and both dashboards) ----------
+function mountUserManagement(root, opts = {}) {
+    ensureRegStyle();
+    const isSuper = db.currentRole === 'Superadmin';
+    const me = db.userProfile?.id;
+    const closeModal = () => { document.getElementById('modal-root').innerHTML = ''; };
+    const changed = () => { if (opts.onChange) opts.onChange(); };
+    let currentPage = 1, q = '';
+
+    const roleBadge = (r) => `<span class="reg-badge" style="background:${r === 'User' ? '#e3efe3;color:#2b5434' : '#e1e8f5;color:#2d4a8a'};text-transform:uppercase;">${esc(r)}</span>`;
+    const stateBadge = (s) => `<span class="reg-badge ${s === 'Active' ? 'on' : 'off'}">${esc(s === 'Blocked' ? 'Blocked' : s)}</span>`;
+
+    function visibleAccounts() {
+      return db.accounts.filter(a => a.status !== 'Deleted' && (isSuper || a.role !== 'Superadmin'));
+    }
+    function actionsFor(a) {
+      if (!isSuper && a.role !== 'User') return [];
+      const list = [];
+      if (a.id !== me) list.push(a.status === 'Blocked' ? { act: 'unblock', label: 'Unblock' } : { act: 'block', label: 'Block' });
+      if (a.role === 'User') list.push({ act: 'rights', label: 'Rights' });
+      list.push({ act: 'edit', label: 'Edit' });
+      return list;
+    }
+
+    function openEdit(acc) {
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:440px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <h3 class="text-lg font-bold">Edit ${esc(acc.role)}</h3>
+              <button type="button" class="text-sm px-2 py-1" id="eu-close">✕</button>
+            </div>
+            <form id="eu-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-5">
+                <div><label class="form-label">First name *</label><input type="text" id="eu-fname" value="${esc(acc.firstName)}" required class="form-input" /></div>
+                <div><label class="form-label">Last name *</label><input type="text" id="eu-lname" value="${esc(acc.lastName)}" required class="form-input" /></div>
+                <div><label class="form-label">Email *</label><input type="email" id="eu-email" value="${esc(acc.email || '')}" required class="form-input" /></div>
+              </div>
+              <div class="flex gap-2.5"><button type="submit" class="btn-primary flex-1 justify-center">Save Changes</button><button type="button" class="btn-secondary" id="eu-cancel">Cancel</button></div>
+            </form>
+          </div>
+        </div>`;
+      document.getElementById('eu-close').onclick = closeModal;
+      document.getElementById('eu-cancel').onclick = closeModal;
+      document.getElementById('eu-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const fname = document.getElementById('eu-fname').value.trim();
+        const lname = document.getElementById('eu-lname').value.trim();
+        const r = await writeRow('user_profiles', 'update', {
+          display_name: `${fname} ${lname}`.trim(), first_name: fname, last_name: lname,
+          email: document.getElementById('eu-email').value.trim()
+        }, acc.id);
+        if (r.error) return showToast(r.error.message);
+        addLog('Account edited', `${fname} ${lname}`);
+        closeModal(); await syncFromSupabase(); render(); changed();
+        if (r.dropped.length) warnDropped(r.dropped); else showToast('User updated.');
+      };
+    }
+
+    function openRights(acc) {
+      const saved = db.permissions[acc.id] || {};
+      const configured = Object.keys(saved).length > 0;
+      const legacyReports = (g) => g.id === 'reports_mgmt' && typeof saved.reports_mgmt?._enabled !== 'boolean';
+      const groupOn = (g) => {
+        if (!configured || legacyReports(g)) return true; // same defaults the app enforces
+        const m = moduleOn(saved, g.id);
+        return m === null ? false : m;
+      };
+      const itemOn = (g, item) => {
+        if (!configured || legacyReports(g)) return true;
+        return Boolean(saved[g.id]?.[item]);
+      };
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:620px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <div><h3 class="text-lg font-bold">Rights — ${esc(acc.username)}</h3><p class="text-xs" style="color:var(--text-secondary);">${esc(acc.email)}</p></div>
+              <button type="button" class="text-sm px-2 py-1" id="rg-close">✕</button>
+            </div>
+            <div class="space-y-3.5 overflow-y-auto pr-1 mb-5" style="max-height:60vh;">
+              ${USER_RIGHTS_GROUPS.map(g => {
+                const on = groupOn(g);
+                return `
+                <div class="border rounded-lg p-3.5" style="border-color:var(--border-color); background:#fcfbf8;">
+                  <div class="flex items-center justify-between mb-2">
+                    <label class="flex items-center gap-2 font-bold text-xs"><input type="checkbox" class="rg-mod" data-g="${g.id}" ${on ? 'checked' : ''} /> ${esc(g.title)}</label>
+                    <div class="flex gap-1.5"><button type="button" class="btn-secondary text-[10px] py-0.5 px-2 rg-all" data-g="${g.id}">All</button><button type="button" class="btn-secondary text-[10px] py-0.5 px-2 rg-none" data-g="${g.id}">None</button></div>
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    ${g.items.map(item => `<label class="flex items-center gap-2 text-xs rg-lbl" style="${on ? '' : 'opacity:.45;'}"><input type="checkbox" class="rights-item-cb" data-group="${g.id}" data-item="${esc(item)}" ${itemOn(g, item) ? 'checked' : ''} ${on ? '' : 'disabled'} /><span>${esc(item)}</span></label>`).join('')}
+                  </div>
+                </div>`;
+              }).join('')}
+            </div>
+            <div class="flex gap-2.5"><button type="button" id="rg-save" class="btn-primary flex-1 justify-center">Save Rights</button><button type="button" class="btn-secondary" id="rg-cancel">Cancel</button></div>
+          </div>
+        </div>`;
+      const items = (g) => document.querySelectorAll(`.rights-item-cb[data-group="${g}"]`);
+      const setEnabled = (g, on) => items(g).forEach(cb => { cb.disabled = !on; cb.closest('.rg-lbl').style.opacity = on ? '' : '.45'; });
+      document.querySelectorAll('.rg-mod').forEach(m => m.onchange = () => setEnabled(m.dataset.g, m.checked));
+      document.querySelectorAll('.rg-all').forEach(b => b.onclick = () => {
+        document.querySelector(`.rg-mod[data-g="${b.dataset.g}"]`).checked = true;
+        setEnabled(b.dataset.g, true); items(b.dataset.g).forEach(cb => { cb.checked = true; });
+      });
+      document.querySelectorAll('.rg-none').forEach(b => b.onclick = () => items(b.dataset.g).forEach(cb => { cb.checked = false; }));
+      document.getElementById('rg-close').onclick = closeModal;
+      document.getElementById('rg-cancel').onclick = closeModal;
+      document.getElementById('rg-save').onclick = async () => {
+        const matrix = {};
+        USER_RIGHTS_GROUPS.forEach(g => {
+          const on = document.querySelector(`.rg-mod[data-g="${g.id}"]`).checked;
+          matrix[g.id] = { _enabled: on };
+          items(g.id).forEach(cb => { matrix[g.id][cb.dataset.item] = on && cb.checked; });
+        });
+        const { error } = await sb.from('user_profiles').update({ permissions: matrix }).eq('id', acc.id);
+        if (error) return showToast(error.message);
+        db.permissions[acc.id] = matrix;
+        addLog('Rights updated', acc.username);
+        closeModal(); showToast(`Saved rights for ${acc.username}.`);
+      };
+    }
+
+    async function setStatus(acc, status) {
+      const { error } = await sb.from('user_profiles').update({ status }).eq('id', acc.id);
+      if (error) return showToast(error.message);
+      addLog(status === 'Blocked' ? 'Account blocked' : 'Account unblocked', acc.username);
+      await syncFromSupabase(); render(); changed();
+      showToast(status === 'Blocked' ? `${acc.username} is blocked.` : `${acc.username} is unblocked.`);
+    }
+
+    function render() {
+      const list = visibleAccounts().filter(a => `${a.username} ${a.email} ${a.role}`.toLowerCase().includes(q.toLowerCase()));
+      const pg = paginate(list, currentPage);
+      currentPage = pg.currentPage;
+      const hadFocus = document.activeElement && document.activeElement.id === 'um-search';
+      root.innerHTML = `
+        <div class="flex items-center justify-between mb-2 flex-wrap gap-3">
+          ${opts.heading === 'h2' ? `<h2 class="text-lg font-bold">${esc(opts.title || 'User Management')}</h2>` : `<h1 class="page-title" style="margin:0; font-size:22px;">User Management</h1>`}
+          <div class="flex items-center gap-2">
+            <input type="text" id="um-search" value="${esc(q)}" placeholder="Search name, email, or role..." class="form-input" style="padding:6px 12px; width:230px; font-size:12px;" />
+            ${opts.canAdd === false ? '' : '<button type="button" id="um-add" class="btn-primary">+ Add User</button>'}
+          </div>
+        </div>
+        <p class="text-xs mb-4" style="color:var(--text-secondary);">${isSuper ? 'Superadmin: manage all accounts, assign the Admin role, and set rights for Users.' : 'Admin: manage Users only. Superadmin accounts are hidden and cannot be modified.'}</p>
+        <div class="erp-table-wrap"><div class="overflow-x-auto"><table class="erp-table">
+          <thead><tr><th>NAME</th><th>EMAIL</th><th>ROLE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
+          <tbody>${pg.slice.length === 0 ? `<tr><td colspan="5"><div class="empty-state-box"><div class="empty-icon-box">👤</div><div class="text-xs font-semibold">No accounts found.</div></div></td></tr>` : pg.slice.map(a => {
+            const acts = actionsFor(a);
+            return `<tr>
+              <td class="font-semibold">${esc(a.username)}</td><td>${esc(a.email || '—')}</td>
+              <td>${roleBadge(a.role)}</td><td>${stateBadge(a.status)}</td>
+              <td>${acts.length ? `<div class="flex gap-1.5">${acts.map(x => `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-act="${x.act}" data-id="${a.id}">${x.label}</button>`).join('')}</div>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+            </tr>`; }).join('')}</tbody>
+        </table></div>
+        <div class="table-footer"><div>${list.length} records</div><div class="flex items-center gap-2"><span>${list.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`}</span><button type="button" id="um-prev" class="page-nav-btn" ${pg.currentPage <= 1 ? 'disabled' : ''}>‹</button><button type="button" id="um-next" class="page-nav-btn" ${pg.currentPage >= pg.totalPages ? 'disabled' : ''}>›</button></div></div></div>`;
+
+      const si = document.getElementById('um-search');
+      si.oninput = () => { q = si.value; currentPage = 1; render(); };
+      if (hadFocus) { si.focus(); try { si.setSelectionRange(q.length, q.length); } catch (e) {} }
+      const umAdd = document.getElementById('um-add');
+      if (umAdd) umAdd.onclick = () => { window.location.href = 'account-details.html'; };
+      document.getElementById('um-prev').onclick = () => { currentPage--; render(); };
+      document.getElementById('um-next').onclick = () => { currentPage++; render(); };
+      root.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+        const acc = db.accounts.find(x => x.id === b.dataset.id);
+        if (!acc) return;
+        // Admins may only touch User accounts (UI check; enforce the same rule in Supabase policies).
+        if (!isSuper && acc.role !== 'User') return;
+        if (b.dataset.act === 'edit') return openEdit(acc);
+        if (b.dataset.act === 'rights') return openRights(acc);
+        if (b.dataset.act === 'block') {
+          if (!(await confirmDialog({ title: 'Block this account?', message: `${acc.username} will no longer be able to sign in.`, confirmText: 'Block' }))) return;
+          return setStatus(acc, 'Blocked');
+        }
+        if (b.dataset.act === 'unblock') return setStatus(acc, 'Active');
+      });
+    }
+    render();
+}
+
+// ---------- System Settings form (used on the Superadmin dashboard and the Settings page) ----------
+function bindSettingsForm(afterSave) {
+  const f = (id) => document.getElementById(id);
+  f('set-org-name').value = db.settings.orgName;
+  f('set-record-entry').value = db.settings.recordEntry;
+  f('set-timeout').value = db.settings.sessionTimeout;
+  f('set-default-role').value = db.settings.defaultRole;
+  f('set-show-stamp').checked = db.settings.showStatusStamp;
+  f('set-retain-deleted').checked = db.settings.retainDeleted;
+  const deletedAccs = db.accounts.filter(a => a.status === 'Deleted').length;
+  const totalDel = db.customers.filter(c => c.status === 'Deleted').length + deletedAccs;
+  const sum = f('sa-deleted-summary');
+  if (sum) sum.textContent = `${totalDel} deleted records · All modules`;
+  f('btn-save-settings').onclick = () => {
+    db.settings.orgName = f('set-org-name').value || 'Hope, Inc.';
+    db.settings.recordEntry = f('set-record-entry').value;
+    db.settings.sessionTimeout = f('set-timeout').value;
+    db.settings.defaultRole = f('set-default-role').value;
+    db.settings.showStatusStamp = f('set-show-stamp').checked;
+    db.settings.retainDeleted = f('set-retain-deleted').checked;
+    saveLocalSettings();
+    if (afterSave) afterSave();
+    showToast('System settings saved.');
+  };
+}
+
+// ---------- Tolerant database writes (skip columns the database does not have yet, report real errors) ----------
+async function writeRow(table, op, payload, id) {
+  const data = { ...payload };
+  const dropped = [];
+  for (let i = 0; i < 12; i++) {
+    let res;
+    if (op === 'insert') res = await sb.from(table).insert(data).select().single();
+    else if (op === 'upsert') res = await sb.from(table).upsert(data, { onConflict: 'id' }).select().single();
+    else res = await sb.from(table).update(data).eq('id', id).select('id');
+    let err = res.error;
+    if (!err && op === 'update' && (!res.data || res.data.length === 0)) {
+      err = { message: 'No rows were updated. The database blocked the change - check the row-level security policy for "' + table + '" in Supabase.' };
+    }
+    if (!err) return { data: res.data, error: null, dropped };
+    const m = /Could not find the '([^']+)' column/.exec(err.message || '');
+    if (m && Object.prototype.hasOwnProperty.call(data, m[1])) {
+      dropped.push(m[1]);
+      delete data[m[1]];
+      if (!Object.keys(data).length) return { data: null, error: null, dropped };
+      continue;
+    }
+    return { data: null, error: err, dropped };
+  }
+  return { data: null, error: { message: 'Too many unknown columns for "' + table + '".' }, dropped };
+}
+
+function warnDropped(dropped) {
+  if (dropped && dropped.length) showToast(`Saved, but your database has no column "${dropped.join('", "')}" yet. Run supabase_updates.sql to store it.`);
+}
+
+// ---------- Simple form page (used for Add / Edit product) ----------
+function renderFormPage({ title, subtitle, backHref, backLabel, fields, submitLabel, onSubmit }) {
+  const main = document.querySelector('main.content-area');
+  main.innerHTML = `
+    <div class="flex items-start justify-between mb-6">
+      <div><div class="eyebrow">WORKSPACE / SUPPORTING STATE</div><h1 class="page-title">${esc(title)}</h1><p class="page-subtitle">${esc(subtitle)}</p></div>
+      <a href="${backHref}" class="btn-secondary">${esc(backLabel)}</a>
+    </div>
+    <form id="rf-form">
+      <div class="panel mb-5"><div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        ${fields.map(f => `<div class="${f.wide ? 'md:col-span-2' : ''}"><label class="form-label">${esc(f.label)}${f.required ? ' *' : ''}</label><input type="${f.type || 'text'}" id="rf-${f.id}" value="${esc(f.value || '')}" ${f.required ? 'required' : ''} class="form-input" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''} /></div>`).join('')}
+      </div></div>
+      <div class="flex items-center justify-between pt-2">
+        <span class="text-xs" style="color:var(--text-muted);">* Required fields</span>
+        <div class="flex gap-2.5"><a href="${backHref}" class="btn-secondary">Cancel</a><button type="submit" class="btn-primary">${esc(submitLabel)}</button></div>
+      </div>
+    </form>`;
+  document.getElementById('rf-form').onsubmit = (e) => {
+    e.preventDefault();
+    onSubmit(Object.fromEntries(fields.map(f => [f.id, document.getElementById('rf-' + f.id).value.trim()])));
+  };
+}
+
+// ---------- Confirmation dialog (replaces the browser's confirm box) ----------
+function confirmDialog({ title = 'Are you sure?', message = '', confirmText = 'Delete', cancelText = 'Cancel', danger = true } = {}) {
+  return new Promise((resolve) => {
+    if (!document.getElementById('hope-confirm-style')) {
+      const st = document.createElement('style');
+      st.id = 'hope-confirm-style';
+      st.textContent = `
+        .hope-confirm-backdrop{position:fixed;inset:0;z-index:100000;background:rgba(20,30,22,.45);display:flex;align-items:center;justify-content:center;padding:16px;opacity:1;transition:opacity .15s ease;}
+        .hope-confirm-backdrop.hide{opacity:0;}
+        .hope-confirm{width:100%;max-width:380px;background:var(--bg-card,#fcfaf4);border:1px solid var(--border-color,#e4decb);border-radius:16px;padding:26px 24px 20px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.25);animation:hope-pop .18s ease;}
+        .hope-confirm-icon{width:52px;height:52px;border-radius:50%;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;font-size:22px;background:#fdecea;}
+        .hope-confirm-icon.safe{background:var(--accent-beige,#eee7d7);}
+        .hope-confirm h3{margin:0 0 6px;font-size:17px;font-weight:700;color:var(--text-primary,#1f241f);}
+        .hope-confirm p{margin:0 0 20px;font-size:13px;line-height:1.5;color:var(--text-secondary,#686459);}
+        .hope-confirm-actions{display:flex;gap:10px;justify-content:center;}
+        .hope-confirm-actions button{flex:1;padding:9px 14px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;}
+        .hope-confirm-cancel{background:#fff;border:1px solid var(--border-color,#e4decb);color:var(--text-primary,#1f241f);}
+        .hope-confirm-cancel:hover{background:var(--accent-beige,#eee7d7);}
+        .hope-confirm-ok{border:1px solid var(--accent-green,#284e36);background:var(--accent-green,#284e36);color:#fff;}
+        .hope-confirm-ok.danger{background:#b42318;border-color:#b42318;}
+        .hope-confirm-ok:hover{filter:brightness(.92);}
+        @keyframes hope-pop{from{transform:scale(.94);opacity:0;}to{transform:scale(1);opacity:1;}}
+      `;
+      document.head.appendChild(st);
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'hope-confirm-backdrop';
+    overlay.innerHTML = `
+      <div class="hope-confirm" role="alertdialog" aria-modal="true">
+        <div class="hope-confirm-icon ${danger ? '' : 'safe'}">${danger ? '🗑️' : '❔'}</div>
+        <h3>${esc(title)}</h3>
+        <p>${esc(message)}</p>
+        <div class="hope-confirm-actions">
+          <button type="button" class="hope-confirm-cancel">${esc(cancelText)}</button>
+          <button type="button" class="hope-confirm-ok ${danger ? 'danger' : ''}">${esc(confirmText)}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+
+    const finish = (value) => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.classList.add('hide');
+      setTimeout(() => overlay.remove(), 150);
+      resolve(value);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); finish(false); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(false); });
+    overlay.querySelector('.hope-confirm-cancel').onclick = () => finish(false);
+    overlay.querySelector('.hope-confirm-ok').onclick = () => finish(true);
+    overlay.querySelector('.hope-confirm-cancel').focus();
+  });
+}
+
+// ---------- Formal page loading screen ----------
+const PageLoader = (() => {
+  let el = null, timer = null, shownAt = 0;
+  const MIN_MS = 450;
+
+  function ensureStyle() {
+    if (document.getElementById('hope-loader-style')) return;
+    const st = document.createElement('style');
+    st.id = 'hope-loader-style';
+    st.textContent = `
+      .hope-loader{position:fixed;inset:0;z-index:99999;background:var(--bg-page,#f7f4ec);display:flex;align-items:center;justify-content:center;opacity:1;transition:opacity .3s ease;}
+      .hope-loader.hide{opacity:0;pointer-events:none;}
+      .hope-loader-box{display:flex;flex-direction:column;align-items:center;gap:10px;}
+      .hope-loader-ring{position:relative;width:76px;height:76px;display:flex;align-items:center;justify-content:center;}
+      .hope-loader-ring::before{content:'';position:absolute;inset:0;border-radius:50%;border:3px solid var(--border-color,#e4decb);border-top-color:var(--accent-green,#284e36);animation:hope-spin .9s linear infinite;}
+      .hope-loader-mark{width:44px;height:44px;border-radius:12px;background:var(--accent-green,#284e36);color:#fff;font-weight:700;font-size:20px;display:flex;align-items:center;justify-content:center;}
+      .hope-loader-title{font-weight:700;font-size:15px;color:var(--text-primary,#1f241f);margin-top:6px;}
+      .hope-loader-text{font-size:12px;color:var(--text-secondary,#686459);}
+      .hope-loader-bar{width:150px;height:3px;border-radius:3px;background:var(--border-color,#e4decb);overflow:hidden;margin-top:4px;}
+      .hope-loader-bar span{display:block;height:100%;width:40%;border-radius:3px;background:var(--accent-green,#284e36);animation:hope-slide 1.1s ease-in-out infinite;}
+      @keyframes hope-spin{to{transform:rotate(360deg);}}
+      @keyframes hope-slide{0%{transform:translateX(-110%);}100%{transform:translateX(280%);}}
+    `;
+    document.head.appendChild(st);
+  }
+
+  function show(label) {
+    ensureStyle();
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'hope-loader';
+      el.innerHTML = `<div class="hope-loader-box"><div class="hope-loader-ring"><div class="hope-loader-mark">H</div></div><div class="hope-loader-title">Hope, Inc. ERP</div><div class="hope-loader-text"></div><div class="hope-loader-bar"><span></span></div></div>`;
+      document.body.appendChild(el);
+      shownAt = Date.now();
+    }
+    el.querySelector('.hope-loader-text').textContent = label || 'Loading…';
+    el.classList.remove('hide');
+    clearTimeout(timer);
+    timer = setTimeout(hide, 10000);
+  }
+
+  function hide() {
+    if (!el) return;
+    const node = el;
+    const wait = Math.max(0, MIN_MS - (Date.now() - shownAt));
+    clearTimeout(timer);
+    el = null;
+    setTimeout(() => {
+      node.classList.add('hide');
+      setTimeout(() => node.remove(), 350);
+    }, wait);
+  }
+
+  window.addEventListener('pageshow', (e) => { if (e.persisted) hide(); });
+  return { show, hide };
+})();
+
+
 const ICONS = {
   dashboard: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>`,
   customers: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
@@ -177,7 +758,7 @@ const HopeCalendar = (() => {
   }
 
   function enhance(root = document) {
-    const allowedPages = ['products', 'product-details', 'price-history', 'sales', 'new-sale', 'record-payment', 'human-resources', 'employee-details', 'sales-details'];
+    const allowedPages = ['reports', 'products', 'product-details', 'price-history', 'sales', 'new-sale', 'record-payment', 'human-resources', 'employee-details', 'sales-details', 'reports'];
     const currentPage = document.body?.dataset?.page || '';
     if (!allowedPages.includes(currentPage)) return;
 
@@ -229,12 +810,12 @@ const SYSTEM_MODULES = [
   {
     id: 'customers', title: 'Customers', icon: ICONS.customers, href: 'customers.html',
     summary: 'Manage active client profiles, contact info, and restore deleted records.',
-    subpages: [{ label: 'Active & Deleted List', href: 'customers.html' }, { label: '+ Add Customer', href: 'customer-details.html' }]
+    subpages: [{ label: 'Customer Register', href: 'customers.html' }, { label: '+ Add Customer', href: 'customers.html?new=1' }]
   },
   {
     id: 'products', title: 'Products', icon: ICONS.products, href: 'products.html',
     summary: 'Catalog SKUs, units of measure, unit pricing, and historical price logs.',
-    subpages: [{ label: 'Product Register', href: 'products.html' }, { label: '+ Product Details', href: 'product-details.html' }, { label: 'Price History', href: 'price-history.html' }]
+    subpages: [{ label: 'Product Register', href: 'products.html' }, { label: '+ Add Product', href: 'product-details.html' }]
   },
   {
     id: 'hr', title: 'Human Resources', icon: ICONS.hr, href: 'human-resources.html',
@@ -244,12 +825,12 @@ const SYSTEM_MODULES = [
   {
     id: 'sales', title: 'Sales', icon: ICONS.sales, href: 'sales.html',
     summary: 'View sales transactions, create new sales orders, and record payments.',
-    subpages: [{ label: 'Sales Register', href: 'sales.html' }, { label: '+ New Sale', href: 'new-sale.html' }, { label: 'Record Payment', href: 'record-payment.html' }]
+    subpages: [{ label: 'Sales Register', href: 'sales.html' }, { label: '+ New Sale', href: 'sales.html?new=1' }]
   },
   {
-    id: 'reports', title: 'Reports', icon: ICONS.reports, href: 'sales-details.html',
-    summary: 'Audit sale balances, line item breakdowns, and payment histories.',
-    subpages: [{ label: 'Sale Details & Balances', href: 'sales-details.html' }]
+    id: 'reports', title: 'Reports', icon: ICONS.reports, href: 'reports.html',
+    summary: 'Top customers, product list, top products, employee lists, job history, and top sales. Print or save as PDF.',
+    subpages: [{ label: 'Open Reports', href: 'reports.html' }]
   },
   {
     id: 'users', title: 'User Management', icon: ICONS.users, href: 'roles-access.html',
@@ -259,17 +840,17 @@ const SYSTEM_MODULES = [
 ];
 
 const USER_RIGHTS_GROUPS = [
-  { id: 'customer_mgmt', title: 'Customer Management', items: ['Add Customer', 'Edit Customer', 'Delete Customer', 'Restore Customer'] },
+  { id: 'customer_mgmt', title: 'Customer Management', items: ['Add Customer', 'Edit Customer', 'Delete Customer'] },
   { id: 'product_mgmt', title: 'Product Management', items: ['Add Product', 'Edit Product', 'Delete Product', 'Add Price', 'Edit Price', 'Delete Price'] },
   { id: 'hr_mgmt', title: 'Human Resources', items: ['Add Job', 'Edit Job', 'Delete Job', 'Add Department', 'Edit Department', 'Delete Department', 'Add Employee', 'Edit Employee', 'Delete Employee', 'View Job History', 'Add Job History', 'Edit Job History', 'Delete Job History'] },
   { id: 'sales_mgmt', title: 'Sales', items: ['Add Sale', 'Edit Sale', 'Delete Sale', 'View Sale Details', 'Add Sale Detail', 'Edit Sale Detail', 'Delete Sale Detail'] },
-  { id: 'reports_mgmt', title: 'Reports', items: ['Top Customers', 'Product Master List', 'Top Products', 'Active Employees', 'All Employees', 'Employee Job History', 'Top Sales'] }
+  { id: 'reports_mgmt', title: 'Reports', items: ['Product Master List', 'Top Sales'] }
 ];
 
 const ROLE_ALLOWED_PAGES = {
-  Superadmin: ['superadmin-dashboard', 'admin-dashboard', 'user-dashboard', 'customers', 'customer-details', 'products', 'product-details', 'price-history', 'human-resources', 'employee-details', 'job-details', 'department-details', 'sales', 'new-sale', 'sales-details', 'record-payment', 'roles-access', 'account-details', 'permissions'],
-  Admin: ['admin-dashboard', 'customers', 'customer-details', 'products', 'product-details', 'price-history', 'human-resources', 'employee-details', 'job-details', 'department-details', 'sales', 'new-sale', 'sales-details', 'record-payment'],
-  User: ['user-dashboard', 'customers', 'customer-details', 'products', 'product-details', 'price-history', 'sales', 'new-sale', 'sales-details', 'record-payment']
+  Superadmin: ['superadmin-dashboard', 'admin-dashboard', 'user-dashboard', 'customers', 'customer-details', 'products', 'product-details', 'human-resources', 'employee-details', 'job-details', 'department-details', 'sales', 'reports', 'roles-access', 'account-details', 'permissions', 'settings'],
+  Admin: ['admin-dashboard', 'customers', 'customer-details', 'products', 'product-details', 'human-resources', 'employee-details', 'job-details', 'department-details', 'sales', 'reports', 'roles-access', 'account-details'],
+  User: ['user-dashboard', 'customers', 'customer-details', 'products', 'product-details', 'human-resources', 'sales', 'reports']
 };
 
 const db = {
@@ -407,10 +988,139 @@ function renderAuthPage(mode) {
   const app = document.getElementById('app');
   if (!app) return;
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const isRecoveryLink =
+    mode === 'forgot' &&
+    (hashParams.get('type') === 'recovery' ||
+      urlParams.get('type') === 'recovery' ||
+      urlParams.get('recovery') === '1' ||
+      Boolean(urlParams.get('code')));
+
+  function renderRecoveryForm(prefillEmail = '') {
+    app.innerHTML = `
+      <div class="auth-layout">
+        ${authAside()}
+        <section class="auth-main">
+          <form class="auth-form" id="recoveryForm">
+            <div class="eyebrow">ACCOUNT RECOVERY</div>
+            <h2>Create new password</h2>
+            <p>Enter your email and choose a new password for your account.</p>
+
+            <div class="field">
+              <label>Email address</label>
+              <input name="email" id="recEmail" type="email" value="${esc(prefillEmail)}" placeholder="you@company.com" required />
+            </div>
+
+            <div class="field">
+              <label>New password</label>
+              <div class="password-wrapper">
+                <input name="new_password" id="newPasswordInput" type="password" minlength="6" required />
+                <button type="button" id="toggleNewPassword" class="toggle-eye" title="Show/Hide Password">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>Confirm new password ***</label>
+              <div class="password-wrapper">
+                <input name="confirm_password" id="confirmPasswordInput" type="password" minlength="6" required />
+                <button type="button" id="toggleConfirmPassword" class="toggle-eye" title="Show/Hide Password">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                </button>
+              </div>
+            </div>
+
+            <button class="wide" type="submit" id="updatePwdBtn">Update Password →</button>
+            <div id="recoveryFeedback" class="form-error"></div>
+
+            <div class="auth-links">
+              <a href="login.html">← Back to sign in</a>
+            </div>
+            <div class="auth-note">🔒 Your password is securely managed with Supabase Auth.</div>
+            <div class="auth-foot"><a href="index.html" style="color:inherit; text-decoration:none;">← Return to Hope, Inc. Home</a></div>
+          </form>
+        </section>
+      </div>
+    `;
+
+    const toggleNew = document.getElementById('toggleNewPassword');
+    const newInp = document.getElementById('newPasswordInput');
+    if (toggleNew && newInp) {
+      toggleNew.onclick = () => { newInp.type = newInp.type === 'password' ? 'text' : 'password'; };
+    }
+
+    const toggleConfirm = document.getElementById('toggleConfirmPassword');
+    const confirmInp = document.getElementById('confirmPasswordInput');
+    if (toggleConfirm && confirmInp) {
+      toggleConfirm.onclick = () => { confirmInp.type = confirmInp.type === 'password' ? 'text' : 'password'; };
+    }
+
+    if (sb && !prefillEmail) {
+      sb.auth.getUser().then(({ data }) => {
+        if (data?.user?.email) {
+          const emailField = document.getElementById('recEmail');
+          if (emailField && !emailField.value) emailField.value = data.user.email;
+        }
+      });
+    }
+
+    document.getElementById('recoveryForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const feedback = document.getElementById('recoveryFeedback');
+      const btn = document.getElementById('updatePwdBtn');
+      feedback.className = 'form-error';
+      feedback.textContent = '';
+
+      if (!sb) { feedback.textContent = 'Supabase client is not initialized.'; return; }
+
+      const newPassword = newInp.value;
+      const confirmPassword = confirmInp.value;
+
+      if (newPassword.length < 6) {
+        feedback.textContent = 'Password must be at least 6 characters.';
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        feedback.textContent = 'Passwords do not match.';
+        return;
+      }
+
+      btn.disabled = true;
+      try {
+        const { error } = await sb.auth.updateUser({ password: newPassword });
+        if (error) throw error;
+
+        feedback.className = 'form-success';
+        feedback.textContent = 'Password updated successfully! Redirecting to sign in…';
+        await sb.auth.signOut();
+        setTimeout(() => { window.location.href = 'login.html'; }, 1600);
+      } catch (err) {
+        feedback.textContent = err.message || 'Unable to update password. Please request a new reset link.';
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if (mode === 'forgot' && sb) {
+    sb.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        renderRecoveryForm(session?.user?.email || '');
+      }
+    });
+  }
+
+  if (isRecoveryLink) {
+    renderRecoveryForm();
+    return;
+  }
+
   const configs = {
     login: ['WELCOME TO HOPE', 'Sign in to your workspace', 'Enter your credentials to access your role dashboard.'],
     register: ['CREATE AN ACCOUNT', 'Create an account', 'Join Hope, Inc. ERP. Instant workspace access upon registration.'],
-    forgot: ['ACCOUNT RECOVERY', 'Reset your password', 'Enter your account email to receive a reset link, or contact your Superadmin for an instant reset.']
+    forgot: ['ACCOUNT RECOVERY', 'Reset your password', 'Enter your account email and we will send you a password reset link.']
   };
   const c = configs[mode];
 
@@ -515,11 +1225,13 @@ function renderAuthPage(mode) {
         }
         window.location.href = getDashboardForRole(prof.role || 'User');
       } else {
-        const redirectUrl = window.location.origin + window.location.pathname.replace('forgot-password.html', 'login.html');
+        const redirectUrl = window.location.origin + window.location.pathname;
         const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: redirectUrl });
         if (error) throw error;
         feedback.className = 'form-success';
-        feedback.textContent = 'Password reset link sent! Check your email inbox.';
+        feedback.textContent = `A password reset link has been sent to ${email}. Please check your email inbox and click the link to create a new password.`;
+        showToast('Password reset email sent!');
+        e.target.reset();
       }
     } catch (err) {
       feedback.textContent = err.message || 'Authentication failed.';
@@ -559,12 +1271,17 @@ async function authenticateWorkspace(page) {
   }
 
   if (db.currentRole === 'User') {
-    const mods = new Set(['dashboard', 'customers', 'products', 'sales', 'reports']);
+    const mods = new Set(['dashboard', 'customers', 'products', 'hr', 'sales', 'reports']);
     const p = prof.permissions;
-    if (p && typeof p === 'object') {
-      if (p.customer_mgmt && Object.values(p.customer_mgmt).every(v => v === false)) mods.delete('customers');
-      if (p.product_mgmt && Object.values(p.product_mgmt).every(v => v === false)) mods.delete('products');
-    }
+    const configured = p && typeof p === 'object' && Object.keys(p).length > 0;
+    const visible = (g, dflt) => { if (!configured) return dflt; const m = moduleOn(p, g); return m === null ? dflt : m; };
+    if (!visible('customer_mgmt', true)) mods.delete('customers');
+    if (!visible('product_mgmt', true)) mods.delete('products');
+    if (!visible('hr_mgmt', true)) mods.delete('hr');
+    if (!visible('sales_mgmt', true)) mods.delete('sales');
+    const reportsGroup = USER_RIGHTS_GROUPS.find(g => g.id === 'reports_mgmt');
+    const reportsSet = configured && typeof p.reports_mgmt?._enabled === 'boolean';
+    if (reportsSet && (p.reports_mgmt._enabled === false || !reportsGroup.items.some(i => p.reports_mgmt[i] === true))) mods.delete('reports');
     db.userGrantedModules = Array.from(mods);
   }
   return true;
@@ -577,12 +1294,7 @@ async function signOutUser() {
 
 function hasRight(groupKey, rightLabel) {
   if (db.currentRole === 'Superadmin' || db.currentRole === 'Admin') return true;
-  const restrictedCustomerRights = ['Edit Sale', 'Delete Sale', 'Edit Sale Detail', 'Delete Sale Detail'];
-  if (db.currentRole === 'User' && restrictedCustomerRights.includes(rightLabel)) return false;
-
-  const perms = db.userProfile?.permissions;
-  if (!perms || Object.keys(perms).length === 0) return true;
-  return Boolean(perms[groupKey]?.[rightLabel]);
+  return userCan(groupKey, rightLabel);
 }
 
 async function syncFromSupabase() {
@@ -605,15 +1317,24 @@ async function syncFromSupabase() {
       sb.from('user_profiles').select('*').order('created_at', { ascending: false })
     ]);
 
+    const jhRes = await sb.from('job_history').select('*').order('effective_date', { ascending: false });
+    db.jobHistory = (jhRes.data || []).map(h => ({
+      id: h.id, employeeId: h.employee_id, jobId: h.job_id, departmentId: h.department_id || h.dept_id || null, effectiveDate: h.effective_date,
+      salary: Number(h.salary || 0), status: h.status === 'Inactive' ? 'Inactive' : 'Active', stampInfo: makeStamp(h, h.status === 'Inactive')
+    }));
+
     db.customers = (custs || []).map((c, idx) => ({
-      id: c.id, code: `C-${String(idx + 1).padStart(3, '0')}`, name: c.customer_name, company: c.company_name,
+      id: c.id, code: c.cust_no || `C-${String(idx + 1).padStart(3, '0')}`, name: c.customer_name, company: c.company_name,
       email: c.email, phone: c.phone, street: c.street_address, city: c.city, state: c.province, postal: c.postal_code,
-      notes: c.notes, status: c.is_deleted ? 'Deleted' : (c.status || 'Active'), deletedOn: c.is_deleted ? (c.created_at || '').slice(0, 10) : null
+      notes: c.notes, status: c.is_deleted ? 'Deleted' : (c.status || 'Active'), deletedOn: c.is_deleted ? (c.created_at || '').slice(0, 10) : null,
+      address: c.address || [c.street_address, c.city, c.province].filter(Boolean).join(', '), payTerms: c.pay_terms || c.payment_terms || c.terms || '',
+      stampInfo: makeStamp(c, !!c.is_deleted)
     }));
 
     db.products = (prods || []).map(p => ({
-      id: p.id, code: shortId(p.id, 'PROD'), name: p.product_name, sku: p.sku, category: p.category,
-      unitMeasure: p.unit, unitPrice: Number(p.unit_price || 0), effectiveDate: p.effective_date || (p.created_at || '').slice(0, 10), description: p.description
+      id: p.id, code: p.product_code || shortId(p.id, 'PROD'), name: p.product_name, sku: p.sku, category: p.category,
+      unitMeasure: p.unit, status: p.status || 'Active', unitPrice: Number(p.unit_price || 0), effectiveDate: p.effective_date || (p.created_at || '').slice(0, 10), description: p.description,
+      stampInfo: makeStamp(p, (p.status || 'Active') !== 'Active')
     }));
 
     db.priceHistory = (ph || []).map(h => {
@@ -621,35 +1342,37 @@ async function syncFromSupabase() {
       const pct = h.previous_price > 0 ? ` (${diff >= 0 ? '+' : ''}${((diff / h.previous_price) * 100).toFixed(1)}%)` : '';
       return {
         id: h.id, productId: h.product_id, effectiveDate: h.effective_date, prevPrice: Number(h.previous_price || 0),
-        newPrice: Number(h.new_price || 0), change: `${diff >= 0 ? '+' : ''}₱${Math.abs(diff).toFixed(2)}${pct}`, changedBy: h.changed_by || 'Admin'
+        newPrice: Number(h.new_price || 0), change: `${diff >= 0 ? '+' : ''}₱${Math.abs(diff).toFixed(2)}${pct}`, changedBy: h.changed_by || 'Admin',
+        status: h.status === 'Inactive' ? 'Inactive' : 'Active', stampInfo: makeStamp(h, h.status === 'Inactive')
       };
     });
 
     db.departments = (depts || []).map((d, idx) => ({
-      id: d.id, code: `DEP-${String(idx + 1).padStart(3, '0')}`, name: d.department_name, description: d.description || 'Organizational department', status: d.status || 'Active', stamp: (d.created_at || '').slice(0, 10)
+      id: d.id, code: `DEP-${String(idx + 1).padStart(3, '0')}`, name: d.department_name, description: d.description || 'Organizational department', status: d.status || 'Active', stamp: (d.created_at || '').slice(0, 10), stampInfo: makeStamp(d, (d.status || 'Active') !== 'Active')
     }));
 
     db.jobs = (jobs || []).map((j, idx) => ({
-      id: j.id, code: `JOB-${String(idx + 1).padStart(3, '0')}`, title: j.job_title, departmentId: j.department_id, description: j.description || j.job_title, status: j.status || 'Active', stamp: (j.created_at || '').slice(0, 10)
+      id: j.id, code: `JOB-${String(idx + 1).padStart(3, '0')}`, title: j.job_title, departmentId: j.department_id, description: j.description || j.job_title, status: j.status || 'Active', stamp: (j.created_at || '').slice(0, 10), stampInfo: makeStamp(j, (j.status || 'Active') !== 'Active')
     }));
 
     db.employees = (emps || []).map((e, idx) => ({
       id: e.id, code: `E-${String(idx + 1).padStart(3, '0')}`, firstName: e.first_name, lastName: e.last_name, email: e.email, phone: e.phone,
-      gender: e.gender, birthDate: e.birth_date, hireDate: e.hire_date, sepDate: e.sep_date, departmentId: e.department_id, jobId: e.job_id, status: e.status || 'Active', stamp: (e.created_at || '').slice(0, 10)
+      gender: e.gender, birthDate: e.birth_date, hireDate: e.hire_date, sepDate: e.sep_date, departmentId: e.department_id, jobId: e.job_id, status: e.status || 'Active', stamp: (e.created_at || '').slice(0, 10), stampInfo: makeStamp(e, (e.status || 'Active') !== 'Active')
     }));
 
     db.saleItems = items || [];
     db.sales = (sales || []).map((s, idx) => {
       const sItems = db.saleItems.filter(i => i.sale_id === s.id).map(i => {
         const prod = db.products.find(p => p.id === i.product_id);
-        return { productId: i.product_id, productName: prod ? prod.name : 'Product', qty: Number(i.quantity), unitPrice: Number(i.unit_price), total: Number(i.line_total) };
+        const lineOff = i.status === 'Inactive';
+        return { id: i.id, productId: i.product_id, productName: prod ? prod.name : 'Product', qty: Number(i.quantity), unitPrice: Number(i.unit_price), total: Number(i.line_total), status: lineOff ? 'Inactive' : 'Active', stampInfo: makeStamp(i, lineOff) };
       });
       const isInactive = s.status === 'Inactive' || s.is_deleted === true;
       return {
-        id: s.id, code: `T-${String(idx + 1).padStart(3, '0')}`, customerId: s.customer_id, employeeId: s.employee_id || null,
+        id: s.id, code: `T-${String(idx + 1).padStart(3, '0')}`, customerId: s.customer_id, employeeId: s.employee_id || s.salesperson_id || s.emp_id || null,
         date: s.sale_date, items: sItems, total: Number(s.total_amount || 0), balance: Number(s.balance || 0),
         paymentStatus: s.payment_status, status: isInactive ? 'Inactive' : 'Active',
-        stampAction: s.updated_at && s.updated_at !== s.created_at ? 'EDITED' : 'CREATED',
+        stampAction: isInactive ? 'DELETED' : (s.updated_at && s.updated_at !== s.created_at ? 'EDITED' : 'CREATED'),
         stampBy: s.updated_by || s.created_by || 'system',
         stampTime: formatStampTimestamp(s.updated_at || s.created_at)
       };
@@ -663,7 +1386,7 @@ async function syncFromSupabase() {
       const parts = (u.display_name || '').split(' ');
       if (u.permissions) db.permissions[u.id] = u.permissions;
       return {
-        id: u.id, code: shortId(u.id, 'ACC'), firstName: parts[0] || u.display_name || 'User', lastName: parts.slice(1).join(' '),
+        id: u.id, code: shortId(u.id, 'ACC'), firstName: u.first_name || parts[0] || u.display_name || 'User', lastName: u.last_name || parts.slice(1).join(' '),
         username: u.display_name || u.email, email: u.email, role: u.role || 'User', status: u.status || 'Active', stamp: (u.created_at || '').slice(0, 10)
       };
     });
@@ -690,7 +1413,7 @@ function renderModuleDirectory(containerId) {
 
   let visibleModules = SYSTEM_MODULES;
   if (role === 'User') visibleModules = SYSTEM_MODULES.filter(m => db.userGrantedModules.includes(m.id));
-  else if (role === 'Admin') visibleModules = SYSTEM_MODULES.filter(m => m.id !== 'users');
+  else if (role === 'Admin') visibleModules = SYSTEM_MODULES;
 
   container.innerHTML = visibleModules.map(m => `
     <div class="module-card">
@@ -744,18 +1467,18 @@ function initShell(activeNav, breadcrumbText) {
       { id: 'products', label: 'Products', icon: ICONS.products, href: 'products.html' },
       { id: 'hr', label: 'Human Resources', icon: ICONS.hr, href: 'human-resources.html' },
       { id: 'sales', label: 'Sales', icon: ICONS.sales, href: 'sales.html' },
-      { id: 'reports', label: 'Reports', icon: ICONS.reports, href: 'sales-details.html' }
+      { id: 'reports', label: 'Reports', icon: ICONS.reports, href: 'reports.html' }
     ];
 
     const adminItems = [
       { id: 'users', label: 'User Management', icon: ICONS.users, href: 'roles-access.html' },
-      { id: 'deleted', label: 'Deleted Records', icon: ICONS.deleted, href: 'customers.html?tab=Deleted' },
-      { id: 'settings', label: 'System Settings', icon: ICONS.settings, href: 'superadmin-dashboard.html#settings' }
+      { id: 'settings', label: 'System Settings', icon: ICONS.settings, href: 'settings.html' }
     ];
 
     const isUser = role === 'User';
     const isAdmin = role === 'Admin';
-    const visibleWorkspace = isUser ? workspaceItems.filter(i => db.userGrantedModules.includes(i.id)) : workspaceItems;
+    const USER_NAV = ['dashboard', 'customers', 'products', 'hr', 'sales', 'reports'];
+    const visibleWorkspace = isUser ? workspaceItems.filter(i => USER_NAV.includes(i.id) && db.userGrantedModules.includes(i.id)) : workspaceItems;
 
     sidebar.innerHTML = `
       <div>
@@ -774,7 +1497,7 @@ function initShell(activeNav, breadcrumbText) {
           <div class="nav-section-label" style="margin-top: 22px;">ADMINISTRATION</div>
           <nav>
             ${adminItems.map(item => {
-              if (isAdmin && (item.id === 'users' || item.id === 'settings')) return '';
+              if (isAdmin && item.id === 'settings') return '';
               return `<a href="${item.href}" class="nav-item ${activeNav === item.id ? 'active' : ''}"><span class="flex items-center gap-3">${item.icon}<span>${item.label}</span></span></a>`;
             }).join('')}
           </nav>
@@ -788,6 +1511,11 @@ function initShell(activeNav, breadcrumbText) {
         </button>
       </div>
     `;
+    sidebar.querySelectorAll('a.nav-item').forEach(a => a.addEventListener('click', (ev) => {
+      const href = a.getAttribute('href') || '';
+      if (ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || !href || href.includes('#')) return;
+      PageLoader.show('Loading ' + a.textContent.trim() + '…');
+    }));
     const signoutBtn = document.getElementById('btn-sidebar-signout');
     if (signoutBtn) signoutBtn.onclick = signOutUser;
   }
@@ -928,6 +1656,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (page === 'landing') { renderLandingPage(); return; }
   if (['login', 'register', 'forgot'].includes(page)) { renderAuthPage(page); return; }
 
+  PageLoader.show('Loading workspace…');
   const authorized = await authenticateWorkspace(page);
   if (!authorized) return;
 
@@ -938,39 +1667,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   // USER DASHBOARD
   // =========================================================
   if (page === 'user-dashboard') {
-    initShell('dashboard', 'User Dashboard');
-    renderModuleDirectory('user-modules-grid');
-    const userName = db.userProfile?.display_name || 'Team Member';
-    document.getElementById('user-dash-heading').textContent = `Welcome, ${userName}`;
+    initShell('dashboard', 'Dashboard');
+    const fullName = db.userProfile?.display_name || (db.authUser?.email || '').split('@')[0] || 'there';
+    const firstName = String(fullName).trim().split(/\s+/)[0];
+    document.getElementById('user-dash-heading').textContent = `Welcome back, ${firstName}!`;
+    const activeSales = db.sales.filter(s => s.status === 'Active');
     document.getElementById('u-kpi-customers').textContent = db.customers.filter(c => c.status === 'Active').length;
-    document.getElementById('u-kpi-products').textContent = db.products.length;
-    document.getElementById('u-kpi-sales').textContent = db.sales.filter(s => s.status === 'Active').length;
-
-    document.querySelectorAll('[data-mod]').forEach(el => {
-      if (!db.userGrantedModules.includes(el.dataset.mod)) el.style.display = 'none';
-    });
-
-    document.getElementById('btn-user-add-new').onclick = () => {
-      const links = [];
-      if (db.userGrantedModules.includes('customers') && hasRight('customer_mgmt', 'Add Customer')) {
-        links.push(`<a href="customer-details.html" class="btn-secondary justify-between"><span>+ New Customer</span><span>→</span></a>`);
-      }
-      if (db.userGrantedModules.includes('products') && hasRight('product_mgmt', 'Add Product')) {
-        links.push(`<a href="product-details.html" class="btn-secondary justify-between"><span>+ New Product</span><span>→</span></a>`);
-      }
-      if (db.userGrantedModules.includes('sales') && hasRight('sales_mgmt', 'Add Sale')) {
-        links.push(`<a href="new-sale.html" class="btn-secondary justify-between"><span>+ New Sale</span><span>→</span></a>`);
-      }
-
-      document.getElementById('modal-root').innerHTML = `
-        <div class="modal-backdrop" onclick="this.remove()">
-          <div class="modal-card" onclick="event.stopPropagation()">
-            <div class="flex justify-between items-center mb-3"><h3 class="text-base font-bold">Quick Entry</h3><button onclick="document.getElementById('modal-root').innerHTML=''">✕</button></div>
-            <p class="text-xs mb-4" style="color:var(--text-secondary);">Select an action permitted for your account:</p>
-            <div class="grid gap-2">${links.length ? links.join('') : '<div class="text-xs">No creation rights assigned to your account.</div>'}</div>
-          </div>
-        </div>`;
-    };
+    document.getElementById('u-kpi-products').textContent = db.products.filter(p => (p.status || 'Active') === 'Active').length;
+    document.getElementById('u-kpi-orders').textContent = activeSales.filter(s => Number(s.balance) > 0).length;
+    const qa = document.getElementById('uq-actions');
+    if (qa) {
+      const defs = [['customers', 'customers.html', '👥 View Customers'], ['products', 'products.html', '📦 Manage Products'], ['hr', 'human-resources.html', '🪪 Human Resources'], ['sales', 'sales.html', '🧾 View Sales'], ['reports', 'reports.html', '📊 Reports']];
+      qa.innerHTML = defs.filter(d => db.userGrantedModules.includes(d[0])).map(d => `<a href="${d[1]}" class="btn-secondary">${d[2]}</a>`).join('');
+    }
+    document.getElementById('u-kpi-revenue').textContent = '₱' + activeSales.reduce((sum, s) => sum + Number(s.total), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   // =========================================================
@@ -979,6 +1689,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (page === 'admin-dashboard') {
     initShell('dashboard', 'Admin Dashboard');
     renderModuleDirectory('admin-modules-grid');
+    mountUserManagement(document.getElementById('um-mount'), { heading: 'h2', title: 'User Management', canAdd: false });
     document.getElementById('kpi-customers').textContent = db.customers.filter(c => c.status === 'Active').length;
     document.getElementById('kpi-products').textContent = db.products.length;
     document.getElementById('kpi-employees').textContent = db.employees.filter(e => e.status === 'Active').length;
@@ -1009,10 +1720,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             <div class="flex justify-between items-center mb-3"><h3 class="text-base font-bold">Add New Record</h3><button onclick="document.getElementById('modal-root').innerHTML=''">✕</button></div>
             <p class="text-xs mb-4" style="color:var(--text-secondary);">Choose a module to create a manual record:</p>
             <div class="grid gap-2">
-              <a href="customer-details.html" class="btn-secondary justify-between"><span>Customer</span><span>→</span></a>
+              <a href="customers.html?new=1" class="btn-secondary justify-between"><span>Customer</span><span>→</span></a>
               <a href="product-details.html" class="btn-secondary justify-between"><span>Product</span><span>→</span></a>
               <a href="human-resources.html?tab=employees" class="btn-secondary justify-between"><span>Employee (HR)</span><span>→</span></a>
-              <a href="new-sale.html" class="btn-secondary justify-between"><span>New Sale</span><span>→</span></a>
+              <a href="sales.html?new=1" class="btn-secondary justify-between"><span>New Sale</span><span>→</span></a>
             </div>
           </div>
         </div>`;
@@ -1026,718 +1737,860 @@ document.addEventListener('DOMContentLoaded', async () => {
     initShell('dashboard', 'Superadmin Dashboard');
     renderModuleDirectory('sa-modules-grid');
 
-    let activeTab = 'all', currentPage = 1, selectedIds = [];
-    document.getElementById('set-org-name').value = db.settings.orgName;
-    document.getElementById('set-record-entry').value = db.settings.recordEntry;
-    document.getElementById('set-timeout').value = db.settings.sessionTimeout;
-    document.getElementById('set-default-role').value = db.settings.defaultRole;
-    document.getElementById('set-show-stamp').checked = db.settings.showStatusStamp;
-    document.getElementById('set-retain-deleted').checked = db.settings.retainDeleted;
-
-    function renderSA() {
+    function renderKpis() {
       const admins = db.accounts.filter(a => a.role === 'Admin' && a.status !== 'Deleted');
       const users = db.accounts.filter(a => a.role === 'User' && a.status !== 'Deleted');
       const deletedAccs = db.accounts.filter(a => a.status === 'Deleted');
-      const totalSys = db.customers.length + db.products.length + db.employees.length + db.sales.length;
-      const totalDel = db.customers.filter(c => c.status === 'Deleted').length + deletedAccs.length;
-
       document.getElementById('sa-kpi-admins').textContent = admins.length;
       document.getElementById('sa-kpi-users').textContent = users.length;
-      document.getElementById('sa-kpi-records').textContent = totalSys;
-      document.getElementById('sa-kpi-deleted').textContent = totalDel;
-      document.getElementById('sa-deleted-summary').textContent = `${totalDel} deleted records · All modules`;
-
-      const tabs = document.querySelectorAll('#sa-account-tabs .tab-btn');
-      tabs[0].textContent = `All accounts (${db.accounts.filter(a => a.status !== 'Deleted').length})`;
-      tabs[1].textContent = `Admins (${admins.length})`;
-      tabs[2].textContent = `Users (${users.length})`;
-      tabs[3].textContent = `Deleted accounts (${deletedAccs.length})`;
-
-      let list = db.accounts;
-      if (activeTab === 'all') list = db.accounts.filter(a => a.status !== 'Deleted');
-      else if (activeTab === 'Admin') list = admins;
-      else if (activeTab === 'User') list = users;
-      else if (activeTab === 'Deleted') list = deletedAccs;
-
-      const q = document.getElementById('sa-acc-search').value.toLowerCase();
-      list = list.filter(a => (a.username || '').toLowerCase().includes(q) || (a.email || '').toLowerCase().includes(q));
-      document.getElementById('sa-acc-badge').textContent = `${list.length} records`;
-
-      const pg = paginate(list, currentPage);
-      document.querySelectorAll('.col-status-stamp').forEach(el => el.style.display = db.settings.showStatusStamp ? '' : 'none');
-
-      const tbody = document.getElementById('sa-accounts-tbody');
-      tbody.innerHTML = pg.slice.length === 0
-        ? `<tr><td colspan="7"><div class="empty-state-box"><div class="empty-icon-box">👤</div><div class="text-xs font-semibold mb-1">No accounts in database yet.</div></div></td></tr>`
-        : pg.slice.map(a => `
-          <tr>
-            <td><input type="checkbox" class="sa-row-cb" data-id="${a.id}" ${selectedIds.includes(a.id) ? 'checked' : ''} /></td>
-            <td>${a.code}</td><td class="font-semibold">${esc(a.username)}</td><td>${esc(a.email || '—')}</td>
-            <td><span class="badge-count">${esc(a.role)}</span></td>
-            <td style="display:${db.settings.showStatusStamp ? '' : 'none'}">${esc(a.status)}</td>
-            <td style="display:${db.settings.showStatusStamp ? '' : 'none'}">${esc(a.stamp)}</td>
-          </tr>`).join('');
-
-      document.getElementById('sa-page-label').textContent = list.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('sa-prev-page').disabled = pg.currentPage <= 1;
-      document.getElementById('sa-next-page').disabled = pg.currentPage >= pg.totalPages;
-      document.getElementById('sa-btn-delete').disabled = selectedIds.length === 0;
-
-      document.querySelectorAll('.sa-row-cb').forEach(cb => {
-        cb.onchange = (e) => {
-          selectedIds = e.target.checked ? [...selectedIds, e.target.dataset.id] : selectedIds.filter(x => x !== e.target.dataset.id);
-          renderSA();
-        };
-      });
+      document.getElementById('sa-kpi-records').textContent = db.customers.length + db.products.length + db.employees.length + db.sales.length;
+      document.getElementById('sa-kpi-deleted').textContent = db.customers.filter(c => c.status === 'Deleted').length + deletedAccs.length;
     }
-
-    document.querySelectorAll('#sa-account-tabs .tab-btn').forEach(btn => {
-      btn.onclick = () => {
-        document.querySelectorAll('#sa-account-tabs .tab-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        activeTab = btn.dataset.tab; currentPage = 1; selectedIds = []; renderSA();
-      };
-    });
-    document.getElementById('sa-acc-search').oninput = () => { currentPage = 1; renderSA(); };
-    document.getElementById('sa-prev-page').onclick = () => { currentPage--; renderSA(); };
-    document.getElementById('sa-next-page').onclick = () => { currentPage++; renderSA(); };
-    document.getElementById('sa-btn-delete').onclick = async () => {
-      await sb.from('user_profiles').update({ status: 'Deleted' }).in('id', selectedIds);
-      selectedIds = []; await syncFromSupabase(); renderSA(); showToast('Selected accounts moved to deleted.');
-    };
-    document.getElementById('btn-save-settings').onclick = () => {
-      db.settings.orgName = document.getElementById('set-org-name').value || 'Hope, Inc.';
-      db.settings.recordEntry = document.getElementById('set-record-entry').value;
-      db.settings.sessionTimeout = document.getElementById('set-timeout').value;
-      db.settings.defaultRole = document.getElementById('set-default-role').value;
-      db.settings.showStatusStamp = document.getElementById('set-show-stamp').checked;
-      db.settings.retainDeleted = document.getElementById('set-retain-deleted').checked;
-      saveLocalSettings();
-      initShell('dashboard', 'Superadmin Dashboard');
-      renderSA();
-      showToast('System settings saved.');
-    };
-    renderSA();
+    renderKpis();
+    mountUserManagement(document.getElementById('um-mount'), { heading: 'h2', title: 'Accounts & access', onChange: renderKpis, canAdd: false });
+    bindSettingsForm(() => { initShell('dashboard', 'Superadmin Dashboard'); renderKpis(); });
   }
 
   // =========================================================
-  // SALES REGISTER (sales.html — Customer View-Only, Admin/Superadmin Edit/Delete)
+  // SYSTEM SETTINGS PAGE (Superadmin only)
+  // =========================================================
+  if (page === 'settings') {
+    initShell('settings', 'System Settings');
+    bindSettingsForm(() => initShell('settings', 'System Settings'));
+  }
+
+  // =========================================================
+  // SALES MANAGEMENT (User view = plain; Admin / Superadmin = Status, Stamp, Restore)
   // =========================================================
   if (page === 'sales') {
-    initShell('sales', 'Sales');
-    let statusTab = 'Active';
-    let currentPage = 1;
+    initShell('sales', 'Sales Management');
+    const isUser = db.currentRole === 'User';
+    const sr = (label) => !isUser || userCan('sales_mgmt', label);
+    const canAdd = sr('Add Sale'), canView = sr('View Sale Details'), canEdit = sr('Edit Sale'), canDel = sr('Delete Sale');
+    const canAddLine = sr('Add Sale Detail'), canEditLine = sr('Edit Sale Detail'), canDelLine = sr('Delete Sale Detail');
+    const closeModal = () => { document.getElementById('modal-root').innerHTML = ''; };
+    const money = (n) => '₱' + Number(n || 0).toFixed(2);
+    const editor = () => db.userProfile?.display_name || db.currentRole;
+    const custLabel = (id) => { const c = db.customers.find(x => x.id === id); return c ? `${c.code} — ${c.name}` : '—'; };
+    const empLabel = (id) => { const e = db.employees.find(x => x.id === id); return e ? `${e.code} — ${e.firstName} ${e.lastName}` : '—'; };
+    const prodLabel = (id, fallback) => { const p = db.products.find(x => x.id === id); return p ? `${p.code} — ${p.name}` : (fallback || 'Product'); };
+    let reg;
 
-    const canEditOrDelete = db.currentRole === 'Admin' || db.currentRole === 'Superadmin';
-
-    function renderSalesList() {
-      const activeSales = db.sales.filter(s => s.status === 'Active');
-      const inactiveSales = db.sales.filter(s => s.status === 'Inactive');
-
-      document.getElementById('tab-sales-active').textContent = `Active (${activeSales.length})`;
-      document.getElementById('tab-sales-inactive').textContent = `Inactive (${inactiveSales.length})`;
-      document.getElementById('tab-sales-all').textContent = `All (${db.sales.length})`;
-
-      document.getElementById('tab-sales-active').classList.toggle('active', statusTab === 'Active');
-      document.getElementById('tab-sales-inactive').classList.toggle('active', statusTab === 'Inactive');
-      document.getElementById('tab-sales-all').classList.toggle('active', statusTab === 'All');
-
-      const q = document.getElementById('sales-search').value.toLowerCase();
-      let base = db.sales;
-      if (statusTab === 'Active') base = activeSales;
-      else if (statusTab === 'Inactive') base = inactiveSales;
-
-      const filtered = base.filter(s => {
-        const cust = db.customers.find(c => c.id === s.customerId);
-        const emp = db.employees.find(e => e.id === s.employeeId);
-        const custText = cust ? `${cust.code} ${cust.name}`.toLowerCase() : '';
-        const empText = emp ? `${emp.code} ${emp.firstName} ${emp.lastName}`.toLowerCase() : '';
-        return s.code.toLowerCase().includes(q) || (s.date || '').includes(q) || custText.includes(q) || empText.includes(q);
-      });
-
-      document.getElementById('sales-count-badge').textContent = `${filtered.length} records`;
-      const pg = paginate(filtered, currentPage);
-
-      const tbody = document.getElementById('sales-tbody');
-      tbody.innerHTML = pg.slice.length === 0
-        ? `<tr><td colspan="8"><div class="empty-state-box"><div class="empty-icon-box">🧾</div><div class="text-xs font-semibold mb-1">No sales records found.</div></div></td></tr>`
-        : pg.slice.map(s => {
-            const cust = db.customers.find(c => c.id === s.customerId);
-            const emp = db.employees.find(e => e.id === s.employeeId);
-            const custLabel = cust ? `${cust.code} — ${esc(cust.name)}` : '—';
-            const empLabel = emp ? `${emp.code} — ${esc(emp.firstName)} ${esc(emp.lastName)}` : 'E-001 — Staff';
-            const statusBg = s.status === 'Active' ? 'background:#e8efe8; color:#2b5434;' : 'background:#f3e8e8; color:#9b2c2c;';
-
-            return `
-              <tr>
-                <td class="font-bold">${esc(s.code)}</td>
-                <td>${esc(s.date || '—')}</td>
-                <td>${custLabel}</td>
-                <td>${empLabel}</td>
-                <td class="font-bold">₱${Number(s.total).toFixed(2)}</td>
-                <td><span class="badge-count" style="${statusBg}">${esc(s.status)}</span></td>
-                <td>
-                  <div class="text-[11px] font-semibold uppercase" style="color:var(--text-secondary);">${esc(s.stampAction)} ${esc(s.stampBy)}</div>
-                  <div class="text-[10px]" style="color:var(--text-muted);">${esc(s.stampTime)}</div>
-                </td>
-                <td>
-                  <div class="flex items-center gap-1.5">
-                    <a href="sales-details.html?sale_id=${s.id}" class="btn-secondary text-[11px] py-1 px-2.5">Details</a>
-                    ${canEditOrDelete ? `
-                      <button type="button" class="btn-secondary text-[11px] py-1 px-2.5 btn-sale-edit" data-id="${s.id}">Edit</button>
-                      <button type="button" class="btn-secondary text-[11px] py-1 px-2.5 btn-sale-delete" data-id="${s.id}" style="color:#b42318;">
-                        ${s.status === 'Inactive' ? 'Restore' : 'Delete'}
-                      </button>
-                    ` : ''}
-                  </div>
-                </td>
-              </tr>
-            `;
-          }).join('');
-
-      document.getElementById('sales-footer-count').textContent = `${filtered.length} records`;
-      document.getElementById('sales-page-info').textContent = filtered.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('sales-prev').disabled = pg.currentPage <= 1;
-      document.getElementById('sales-next').disabled = pg.currentPage >= pg.totalPages;
-
-      if (canEditOrDelete) {
-        document.querySelectorAll('.btn-sale-edit').forEach(btn => {
-          btn.onclick = () => {
-            const sale = db.sales.find(x => x.id === btn.dataset.id);
-            if (sale) openEditSaleModal(sale, renderSalesList);
-          };
-        });
-
-        document.querySelectorAll('.btn-sale-delete').forEach(btn => {
-          btn.onclick = async () => {
-            const sale = db.sales.find(x => x.id === btn.dataset.id);
-            if (!sale) return;
-            const nextStatus = sale.status === 'Inactive' ? 'Active' : 'Inactive';
-            const isDeletedFlag = nextStatus === 'Inactive';
-
-            const { error } = await sb.from('sales').update({
-              status: nextStatus
-            }).eq('id', sale.id);
-
-            if (error) {
-              await sb.from('sales').update({ is_deleted: isDeletedFlag }).eq('id', sale.id);
-            }
-
-            addLog(nextStatus === 'Inactive' ? 'Sale deactivated' : 'Sale restored', sale.code);
-            await syncFromSupabase();
-            renderSalesList();
-            showToast(`Sale ${sale.code} marked ${nextStatus}.`);
-          };
-        });
-      }
+    // ---------- New Sale (transaction header) ----------
+    function openNewSale() {
+      const nextCode = `T-${String(db.sales.length + 1).padStart(3, '0')}`;
+      const today = new Date().toISOString().slice(0, 10);
+      const custOptions = db.customers.filter(c => c.status === 'Active').map(c => `<option value="${c.id}">${esc(c.code)} — ${esc(c.name)}</option>`).join('');
+      const empOptions = db.employees.filter(e => e.status === 'Active').map(e => `<option value="${e.id}">${esc(e.code)} — ${esc(e.firstName)} ${esc(e.lastName)}</option>`).join('');
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:380px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <div><h3 class="text-lg font-bold">New Sale</h3><p class="text-xs" style="color:var(--text-secondary);">Transaction header</p></div>
+              <button type="button" class="text-sm px-2 py-1" id="ns-close">✕</button>
+            </div>
+            <form id="ns-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Transaction No.</label><input type="text" value="${nextCode}" disabled class="form-input" /></div>
+                <div><label class="form-label">Sales Date *</label><input type="date" id="ns-date" value="${today}" required class="form-input" /></div>
+                <div><label class="form-label">Customer *</label><select id="ns-cust" required class="form-input"><option value="">Select customer</option>${custOptions}</select></div>
+                <div><label class="form-label">Employee (Salesperson)</label><select id="ns-emp" class="form-input"><option value="">Select employee</option>${empOptions}</select></div>
+              </div>
+              <button type="submit" class="btn-primary w-full mb-2" style="width:100%;">Save Sale</button>
+              <button type="button" class="btn-secondary w-full" style="width:100%;" id="ns-cancel">Cancel</button>
+            </form>
+          </div>
+        </div>`;
+      HopeCalendar.enhance(document.getElementById('modal-root'));
+      document.getElementById('ns-close').onclick = closeModal;
+      document.getElementById('ns-cancel').onclick = closeModal;
+      document.getElementById('ns-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const custId = document.getElementById('ns-cust').value;
+        const empId = document.getElementById('ns-emp').value;
+        const date = HopeCalendar.getISO('ns-date') || today;
+        if (!custId) return showToast('Select a customer.');
+        const r = await writeRow('sales', 'insert', { customer_id: custId, sale_date: date, total_amount: 0, balance: 0, payment_status: 'Unpaid', employee_id: empId || null, created_by: editor() });
+        if (r.error) return showToast('Error: ' + r.error.message);
+        addLog('Sale created', nextCode);
+        await syncFromSupabase(); reg.render();
+        if (r.dropped.length) warnDropped(r.dropped); else showToast(`Sale ${nextCode} saved. Add its line items.`);
+        openSaleDetails(r.data.id, 'Active');
+      };
     }
 
-    document.getElementById('tab-sales-active').onclick = () => { statusTab = 'Active'; currentPage = 1; renderSalesList(); };
-    document.getElementById('tab-sales-inactive').onclick = () => { statusTab = 'Inactive'; currentPage = 1; renderSalesList(); };
-    document.getElementById('tab-sales-all').onclick = () => { statusTab = 'All'; currentPage = 1; renderSalesList(); };
-    document.getElementById('sales-search').oninput = () => { currentPage = 1; renderSalesList(); };
-    document.getElementById('sales-prev').onclick = () => { currentPage--; renderSalesList(); };
-    document.getElementById('sales-next').onclick = () => { currentPage++; renderSalesList(); };
+    // ---------- Edit Sale (header) ----------
+    function openEditSale(id) {
+      const sale = db.sales.find(x => x.id === id);
+      if (!sale) return;
+      const custOptions = db.customers.filter(c => c.status === 'Active' || c.id === sale.customerId).map(c => `<option value="${c.id}" ${c.id === sale.customerId ? 'selected' : ''}>${esc(c.code)} — ${esc(c.name)}</option>`).join('');
+      const empOptions = `<option value="">Unassigned</option>` + db.employees.map(e => `<option value="${e.id}" ${e.id === sale.employeeId ? 'selected' : ''}>${esc(e.code)} — ${esc(e.firstName)} ${esc(e.lastName)}</option>`).join('');
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:420px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <h3 class="text-lg font-bold">Edit Sale — ${esc(sale.code)}</h3>
+              <button type="button" class="text-sm px-2 py-1" id="es-close">✕</button>
+            </div>
+            <form id="es-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Customer *</label><select id="es-cust" required class="form-input">${custOptions}</select></div>
+                <div><label class="form-label">Sales Date *</label><input type="date" id="es-date" value="${esc(sale.date || '')}" required class="form-input" /></div>
+                <div><label class="form-label">Employee</label><select id="es-emp" class="form-input">${empOptions}</select></div>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="es-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      HopeCalendar.enhance(document.getElementById('modal-root'));
+      document.getElementById('es-close').onclick = closeModal;
+      document.getElementById('es-cancel').onclick = closeModal;
+      document.getElementById('es-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const r = await writeRow('sales', 'update', {
+          customer_id: document.getElementById('es-cust').value || null,
+          sale_date: HopeCalendar.getISO('es-date') || sale.date,
+          employee_id: document.getElementById('es-emp').value || null
+        }, sale.id);
+        if (r.error) return showToast('Error: ' + r.error.message);
+        await touchStamp('sales', sale.id);
+        addLog('Sale edited', sale.code);
+        closeModal(); await syncFromSupabase(); reg.render();
+        if (r.dropped.length) warnDropped(r.dropped); else showToast('Sale updated.');
+      };
+    }
 
-    renderSalesList();
+    // ---------- Sale Details (line items) ----------
+    async function recalcSale(saleId) {
+      await syncFromSupabase();
+      const sale = db.sales.find(x => x.id === saleId);
+      if (!sale) return;
+      const total = sale.items.filter(i => i.status === 'Active').reduce((s, i) => s + Number(i.total), 0);
+      const paid = db.payments.filter(p => p.saleId === saleId).reduce((s, p) => s + Number(p.amount), 0);
+      const bal = Math.max(0, total - paid);
+      const payStatus = (bal === 0 && total > 0) ? 'Paid' : paid > 0 ? 'Partial' : 'Unpaid';
+      const { error } = await sb.from('sales').update({ total_amount: total, balance: bal, payment_status: payStatus }).eq('id', saleId);
+      if (error) showToast('Error: ' + error.message);
+      await touchStamp('sales', saleId);
+      await syncFromSupabase();
+      reg.render();
+    }
+
+    // Used only when the sale_items table has no id column to target a single row.
+    async function rebuildLines(sale, items) {
+      await sb.from('sale_items').delete().eq('sale_id', sale.id);
+      if (!items.length) return null;
+      const r = await sb.from('sale_items').insert(items.map(i => ({ sale_id: sale.id, product_id: i.productId, quantity: i.qty, unit_price: i.unitPrice, line_total: i.total })));
+      return r.error || null;
+    }
+
+    function openSaleDetails(id, filter) {
+      const sale = db.sales.find(x => x.id === id);
+      if (!sale) return;
+      filter = isUser ? 'Active' : (filter || 'Active');
+      const indexed = sale.items.map((it, idx) => ({ it, idx }));
+      const lines = indexed.filter(({ it }) => filter === 'All' || it.status === filter);
+      const activeTotal = sale.items.filter(i => i.status === 'Active').reduce((s, i) => s + Number(i.total), 0);
+      const cols = isUser ? 5 : 7;
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:${isUser ? 640 : 780}px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-3">
+              <div>
+                <h3 class="text-lg font-bold">Sale Details — ${esc(sale.code)}</h3>
+                <p class="text-xs" style="color:var(--text-secondary);">${esc(sale.date || '—')} · ${esc(custLabel(sale.customerId))}</p>
+              </div>
+              <button type="button" class="text-sm px-2 py-1" id="sd-close">✕</button>
+            </div>
+            <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+              ${isUser ? '<span></span>' : pillsHtml(['Active', 'Inactive', 'All'].map(f => ({ key: f, label: f })), filter, 'data-lf')}
+              ${canAddLine ? `<button type="button" id="sd-add" class="btn-primary text-xs">+ Add Line</button>` : ''}
+            </div>
+            <div class="erp-table-wrap"><div class="overflow-x-auto"><table class="erp-table">
+              <thead><tr><th>PRODUCT</th><th>QTY</th><th>UNIT PRICE</th><th>LINE TOTAL</th>${isUser ? '' : '<th>STATUS</th><th>STAMP</th>'}<th>ACTIONS</th></tr></thead>
+              <tbody>
+                ${lines.length === 0 ? `<tr><td colspan="${cols}" class="text-center text-xs py-4">No line items.</td></tr>` : lines.map(({ it, idx }) => `
+                  <tr class="${it.status === 'Inactive' ? 'reg-row-off' : ''}">
+                    <td class="font-semibold">${esc(prodLabel(it.productId, it.productName))}</td>
+                    <td>${it.qty}</td>
+                    <td>${money(it.unitPrice)}</td>
+                    <td class="font-bold">${money(it.total)}</td>
+                    ${isUser ? '' : `<td>${statusBadge(it.status)}</td><td>${stampCell(it.stampInfo)}</td>`}
+                    <td><div class="flex items-center gap-1.5">
+                      ${it.status === 'Active'
+                        ? `${canEditLine ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-la="edit" data-idx="${idx}">Edit</button>` : ''}${canDelLine ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-la="delete" data-idx="${idx}">Delete</button>` : ''}`
+                        : `${canDelLine ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-la="restore" data-idx="${idx}">Restore</button>` : ''}`}
+                    </div></td>
+                  </tr>`).join('')}
+              </tbody>
+            </table></div></div>
+            <div class="text-right text-sm font-bold mt-3">Total: ${money(activeTotal)}</div>
+          </div>
+        </div>`;
+      document.getElementById('sd-close').onclick = closeModal;
+      const addBtn = document.getElementById('sd-add');
+      if (addBtn) addBtn.onclick = () => openLineForm(id, null, filter);
+      document.querySelectorAll('[data-lf]').forEach(b => b.onclick = () => openSaleDetails(id, b.dataset.lf));
+      document.querySelectorAll('[data-la]').forEach(b => b.onclick = async () => {
+        const idx = parseInt(b.dataset.idx, 10);
+        const line = sale.items[idx];
+        if (!line) return;
+        if (b.dataset.la === 'edit') return openLineForm(id, idx, filter);
+        if (b.dataset.la === 'delete') {
+          if (!(await confirmDialog({ title: 'Delete this line?', message: 'This line item will be removed and the sale total will be recalculated.' }))) return;
+          let error;
+          if (line.id) {
+            ({ error } = await sb.from('sale_items').update({ status: 'Inactive' }).eq('id', line.id));
+            if (error) ({ error } = await sb.from('sale_items').delete().eq('id', line.id));
+          } else {
+            error = await rebuildLines(sale, sale.items.filter((_, i) => i !== idx));
+          }
+          if (error) return showToast('Error: ' + error.message);
+        } else {
+          const { error } = await sb.from('sale_items').update({ status: 'Active' }).eq('id', line.id);
+          if (error) return showToast('Error: ' + error.message);
+        }
+        await recalcSale(id);
+        openSaleDetails(id, filter);
+      });
+    }
+
+    function openLineForm(saleId, idx, filter) {
+      const sale = db.sales.find(x => x.id === saleId);
+      if (!sale) return;
+      const line = idx === null ? null : sale.items[idx];
+      const prods = db.products.filter(p => p.status === 'Active' || (line && p.id === line.productId));
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:440px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <h3 class="text-lg font-bold">${line ? 'Edit Line' : 'Add Line'} — ${esc(sale.code)}</h3>
+              <button type="button" class="text-sm px-2 py-1" id="lf-close">✕</button>
+            </div>
+            <form id="lf-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Product *</label>
+                  <select id="lf-prod" required class="form-input"><option value="">Select product</option>
+                    ${prods.map(p => `<option value="${p.id}" data-price="${p.unitPrice}" ${line && line.productId === p.id ? 'selected' : ''}>${esc(p.code)} — ${esc(p.name)}</option>`).join('')}
+                  </select></div>
+                <div><label class="form-label">Quantity *</label><input type="number" min="1" step="1" id="lf-qty" value="${line ? line.qty : ''}" required class="form-input" /></div>
+                <p class="text-[11px]" style="color:var(--text-muted);">The unit price is taken from the product's current price.</p>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="lf-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">Save</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      document.getElementById('lf-close').onclick = () => openSaleDetails(saleId, filter);
+      document.getElementById('lf-cancel').onclick = () => openSaleDetails(saleId, filter);
+      document.getElementById('lf-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const pid = document.getElementById('lf-prod').value;
+        const qty = parseFloat(document.getElementById('lf-qty').value);
+        const chosen = db.products.find(p => p.id === pid);
+        const price = (line && line.productId === pid) ? line.unitPrice : Number(chosen ? chosen.unitPrice : 0);
+        if (!pid || !qty) return showToast('Select a product and a quantity.');
+        if (!(price > 0)) return showToast('This product has no price yet. Add one with the Prices button on the Products page.');
+        const payload = { product_id: pid, quantity: qty, unit_price: price, line_total: qty * price };
+        let error;
+        if (!line) {
+          ({ error } = await sb.from('sale_items').insert({ sale_id: sale.id, ...payload }));
+        } else if (line.id) {
+          ({ error } = await sb.from('sale_items').update(payload).eq('id', line.id));
+        } else {
+          const prod = db.products.find(p => p.id === pid);
+          const items = sale.items.map((it, i) => i === idx ? { productId: pid, productName: prod ? prod.name : 'Product', qty, unitPrice: price, total: qty * price } : it);
+          error = await rebuildLines(sale, items);
+        }
+        if (error) return showToast('Error: ' + error.message);
+        if (line && line.id) await touchStamp('sale_items', line.id);
+        await recalcSale(saleId);
+        openSaleDetails(saleId, filter);
+        showToast('Line saved.');
+      };
+    }
+
+    // ---------- Register ----------
+    reg = createRegister({
+      root: document.querySelector('main.content-area'),
+      simple: isUser,
+      title: 'Sales Management',
+      addLabel: '+ New Sale',
+      canAdd,
+      searchPlaceholder: 'Search sales...',
+      showStamp: false,
+      columns: ['TRANS NO', 'SALES DATE', 'CUSTOMER', 'EMPLOYEE', 'TOTAL PAYMENT'],
+      items: () => isUser ? db.sales.filter(s => s.status === 'Active') : db.sales,
+      status: (s) => s.status,
+      id: (s) => s.id,
+      searchText: (s) => `${s.code} ${s.date || ''} ${custLabel(s.customerId)} ${empLabel(s.employeeId)}`,
+      cells: (s) => [`<span class="font-bold">${esc(s.code)}</span>`, esc(s.date || '—'), esc(custLabel(s.customerId)), esc(empLabel(s.employeeId)), `<span class="font-bold">${money(s.total)}</span>`],
+      stamp: (s) => ({ action: s.stampAction, by: s.stampBy, time: s.stampTime }),
+      actions: (s, state) => state === 'Active'
+        ? [canView && { act: 'details', label: 'Details' }, canEdit && { act: 'edit', label: 'Edit' }, canDel && { act: 'delete', label: 'Delete' }].filter(Boolean)
+        : [canView && { act: 'details', label: 'Details' }, canDel && { act: 'restore', label: 'Restore' }].filter(Boolean),
+      onAdd: () => openNewSale(),
+      onAction: async (act, id) => {
+        const sale = db.sales.find(x => x.id === id);
+        if (!sale) return;
+        if (act === 'details') return openSaleDetails(id, 'Active');
+        if (act === 'edit') return openEditSale(id);
+        if (act === 'delete') {
+          if (!(await confirmDialog({ title: 'Delete this sale?', message: `Sale ${sale.code} will be marked Inactive.` }))) return;
+          let r = await writeRow('sales', 'update', { status: 'Inactive' }, id);
+          if (r.error || r.dropped.length) r = await writeRow('sales', 'update', { is_deleted: true }, id);
+          if (r.error) return showToast('Error: ' + r.error.message);
+          if (r.dropped.length) return showToast('Cannot delete: the sales table has no "status" or "is_deleted" column. Run supabase_updates.sql.');
+          await touchStamp('sales', id);
+          addLog('Sale deactivated', sale.code);
+          await syncFromSupabase(); reg.render(); showToast(`Sale ${sale.code} deleted.`);
+        }
+        if (act === 'restore') {
+          let r = await writeRow('sales', 'update', { status: 'Active' }, id);
+          if (r.error || r.dropped.length) r = await writeRow('sales', 'update', { is_deleted: false }, id);
+          if (r.error) return showToast('Error: ' + r.error.message);
+          if (r.dropped.length) return showToast('Cannot restore: the sales table has no "status" or "is_deleted" column. Run supabase_updates.sql.');
+          await touchStamp('sales', id);
+          addLog('Sale restored', sale.code);
+          await syncFromSupabase(); reg.render(); showToast(`Sale ${sale.code} restored.`);
+        }
+      }
+    });
+    reg.render();
+    if (canAdd && new URLSearchParams(window.location.search).get('new') === '1') openNewSale();
   }
 
   // =========================================================
-  // CUSTOMERS
+  // CUSTOMER MANAGEMENT (User: plain list · Admin / Superadmin: Active / Inactive / All + Stamp)
   // =========================================================
   if (page === 'customers') {
-    const urlParams = new URLSearchParams(window.location.search);
-    let tab = urlParams.get('tab') === 'Deleted' ? 'Deleted' : 'Active';
-    initShell(tab === 'Deleted' ? 'deleted' : 'customers', 'Customers');
-    let currentPage = 1, selectedIds = [];
+    initShell('customers', 'Customers');
+    const isUser = db.currentRole === 'User';
+    const closeModal = () => { document.getElementById('modal-root').innerHTML = ''; };
+    const tabParam = new URLSearchParams(window.location.search).get('tab');
+    const canAdd = hasRight('customer_mgmt', 'Add Customer');
+    const canEdit = hasRight('customer_mgmt', 'Edit Customer');
+    const canDel = hasRight('customer_mgmt', 'Delete Customer');
+    let reg;
 
-    if (!hasRight('customer_mgmt', 'Add Customer')) {
-      const addBtn = document.getElementById('btn-cust-add-new');
-      if (addBtn) addBtn.style.display = 'none';
+    function openCustomerForm(c) {
+      const nextNo = `C-${String(db.customers.length + 1).padStart(3, '0')}`;
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:480px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <h3 class="text-lg font-bold">${c ? `Edit Customer — ${esc(c.code)}` : 'Add Customer'}</h3>
+              <button type="button" class="text-sm px-2 py-1" id="cf-close">✕</button>
+            </div>
+            <form id="cf-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Cust No *</label><input type="text" id="cf-no" value="${esc(c ? c.code : nextNo)}" required class="form-input" /></div>
+                <div><label class="form-label">Customer name *</label><input type="text" id="cf-name" value="${esc(c ? c.name : '')}" required class="form-input" /></div>
+                <div><label class="form-label">Address</label><input type="text" id="cf-address" value="${esc(c ? c.address : '')}" class="form-input" /></div>
+                <div><label class="form-label">Payment terms</label><input type="text" id="cf-terms" value="${esc(c ? c.payTerms : '')}" placeholder="e.g. Net 30" class="form-input" /></div>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="cf-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">${c ? 'Save Changes' : 'Save Customer'}</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      document.getElementById('cf-close').onclick = closeModal;
+      document.getElementById('cf-cancel').onclick = closeModal;
+      document.getElementById('cf-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const payload = {
+          cust_no: document.getElementById('cf-no').value.trim(),
+          customer_name: document.getElementById('cf-name').value.trim(),
+          street_address: document.getElementById('cf-address').value.trim(),
+          city: '', province: '',
+          pay_terms: document.getElementById('cf-terms').value.trim()
+        };
+        const r = c ? await writeRow('customers', 'update', payload, c.id) : await writeRow('customers', 'insert', payload);
+        if (r.error) return showToast('Error: ' + r.error.message);
+        if (c) await touchStamp('customers', c.id);
+        addLog(c ? 'Customer edited' : 'Customer added', payload.customer_name);
+        closeModal(); await syncFromSupabase(); reg.render();
+        if (r.dropped.length) warnDropped(r.dropped); else showToast(c ? 'Customer updated.' : 'Customer saved.');
+      };
     }
 
-    function openEditCustomerModal(cust) {
+    reg = createRegister({
+      root: document.querySelector('main.content-area'),
+      simple: isUser,
+      title: 'Customer Management',
+      addLabel: '+ Add Customer',
+      canAdd,
+      searchPlaceholder: 'Search customers...',
+      initialFilter: (tabParam === 'Deleted' || tabParam === 'Inactive') ? 'Inactive' : 'Active',
+      columns: ['CUST NO', 'CUSTOMER NAME', 'ADDRESS', 'PAY TERMS'],
+      items: () => isUser ? db.customers.filter(c => c.status === 'Active') : db.customers,
+      status: (c) => (c.status === 'Active' ? 'Active' : 'Inactive'),
+      id: (c) => c.id,
+      searchText: (c) => `${c.code} ${c.name} ${c.address || ''} ${c.payTerms || ''}`,
+      cells: (c) => [`<span class="font-bold">${esc(c.code)}</span>`, `<span class="font-semibold">${esc(c.name)}</span>`, esc(c.address || '—'), esc(c.payTerms || '—')],
+      stamp: (c) => c.stampInfo,
+      actions: (c, state) => state === 'Active'
+        ? [canEdit && { act: 'edit', label: 'Edit' }, canDel && { act: 'delete', label: 'Delete' }].filter(Boolean)
+        : [{ act: 'restore', label: 'Restore' }],
+      onAdd: () => openCustomerForm(null),
+      onAction: async (act, id) => {
+        const c = db.customers.find(x => x.id === id);
+        if (!c) return;
+        if (act === 'edit') return openCustomerForm(c);
+        if (act === 'delete') {
+          if (!(await confirmDialog({ title: 'Delete this customer?', message: `${c.name} will be marked Inactive.${isUser ? '' : ' You can restore it later.'}` }))) return;
+          const r = await writeRow('customers', 'update', { is_deleted: true }, id);
+          if (r.error) return showToast('Error: ' + r.error.message);
+          await touchStamp('customers', id);
+          addLog('Customer deleted', c.code);
+          await syncFromSupabase(); reg.render(); showToast('Customer deleted.');
+        }
+        if (act === 'restore') {
+          const r = await writeRow('customers', 'update', { is_deleted: false }, id);
+          if (r.error) return showToast('Error: ' + r.error.message);
+          await touchStamp('customers', id);
+          addLog('Customer restored', c.code);
+          await syncFromSupabase(); reg.render(); showToast('Customer restored.');
+        }
+      }
+    });
+    reg.render();
+    if (canAdd && new URLSearchParams(window.location.search).get('new') === '1') openCustomerForm(null);
+  }
+
+  // =========================================================
+  // CUSTOMER DETAILS (old add page) - the Add Customer form now lives on the Customers page
+  // =========================================================
+  if (page === 'customer-details') {
+    window.location.replace('customers.html?new=1');
+  }
+
+  // =========================================================
+  // PRODUCT MANAGEMENT — USER VIEW ONLY
+  // =========================================================
+  if (page === 'products' && db.currentRole === 'User') {
+    initShell('products', 'Product Management');
+    let currentPage = 1;
+    const canAdd = hasRight('product_mgmt', 'Add Product');
+    const canEdit = hasRight('product_mgmt', 'Edit Product');
+    const canDel = hasRight('product_mgmt', 'Delete Product');
+    const canAddPrice = hasRight('product_mgmt', 'Add Price');
+    const canEditPrice = hasRight('product_mgmt', 'Edit Price');
+    const canDelPrice = hasRight('product_mgmt', 'Delete Price');
+    const closeModal = () => { document.getElementById('modal-root').innerHTML = ''; };
+
+    document.querySelector('main.content-area').innerHTML = `
+      <div class="flex items-center justify-between mb-5 flex-wrap gap-3">
+        <h1 class="page-title" style="margin:0;">Product Management</h1>
+        <div class="flex items-center gap-2">
+          <input type="text" id="up-search" placeholder="Search products..." class="form-input" style="padding:6px 12px; width:210px; font-size:12px;" />
+          ${canAdd ? `<a href="product-details.html" class="btn-primary">+ Add Product</a>` : ''}
+        </div>
+      </div>
+      <div class="erp-table-wrap">
+        <table class="erp-table">
+          <thead><tr><th>PROD CODE</th><th>DESCRIPTION</th><th>UNIT</th><th>CURRENT PRICE</th><th>ACTIONS</th></tr></thead>
+          <tbody id="up-tbody"></tbody>
+        </table>
+        <div class="table-footer">
+          <div id="up-count">0 records</div>
+          <div class="flex items-center gap-2"><span id="up-page-info">No pages</span><button id="up-prev" class="page-nav-btn" disabled>‹</button><button id="up-next" class="page-nav-btn" disabled>›</button></div>
+        </div>
+      </div>`;
+
+    function activeProducts() { return db.products.filter(p => (p.status || 'Active') === 'Active'); }
+
+    function renderUserProducts() {
+      const q = document.getElementById('up-search').value.toLowerCase();
+      const list = activeProducts().filter(p => `${p.code} ${p.name} ${p.sku || ''} ${p.unitMeasure || ''}`.toLowerCase().includes(q));
+      const pg = paginate(list, currentPage);
+      document.getElementById('up-tbody').innerHTML = pg.slice.length === 0
+        ? `<tr><td colspan="5"><div class="empty-state-box"><div class="empty-icon-box">📦</div><div class="text-xs font-semibold">No products found.</div></div></td></tr>`
+        : pg.slice.map(p => `
+          <tr>
+            <td class="font-bold">${esc(p.code)}</td>
+            <td>${esc(p.name)}</td>
+            <td>${esc(p.unitMeasure || '—')}</td>
+            <td>${p.unitPrice > 0 ? '₱' + Number(p.unitPrice).toFixed(2) : '—'}</td>
+            <td><div class="flex items-center gap-1.5">
+              <button type="button" class="btn-secondary text-[11px] py-1 px-2.5 up-prices" data-id="${p.id}">Prices</button>
+              ${canEdit ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5 up-edit" data-id="${p.id}">Edit</button>` : ''}
+              ${canDel ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5 up-del" data-id="${p.id}">Delete</button>` : ''}
+            </div></td>
+          </tr>`).join('');
+      document.getElementById('up-count').textContent = `${list.length} records`;
+      document.getElementById('up-page-info').textContent = list.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
+      document.getElementById('up-prev').disabled = pg.currentPage <= 1;
+      document.getElementById('up-next').disabled = pg.currentPage >= pg.totalPages;
+
+      document.querySelectorAll('.up-prices').forEach(b => b.onclick = () => openPriceList(b.dataset.id));
+      document.querySelectorAll('.up-edit').forEach(b => b.onclick = () => openEditProduct(b.dataset.id));
+      document.querySelectorAll('.up-del').forEach(b => b.onclick = async () => {
+        const p = db.products.find(x => x.id === b.dataset.id);
+        if (!p) return;
+        if (!(await confirmDialog({ title: 'Delete this product?', message: `${p.name} will be permanently removed from the product list.` }))) return;
+        const { error } = await sb.from('products').delete().eq('id', p.id);
+        if (error) return showToast(error.message);
+        await syncFromSupabase(); renderUserProducts(); showToast('Product deleted.');
+      });
+    }
+
+    function openEditProduct(id) {
+      const p = db.products.find(x => x.id === id);
+      if (!p) return;
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:440px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <h3 class="text-lg font-bold">Edit Product — ${esc(p.code)}</h3>
+              <button type="button" class="text-sm px-2 py-1" id="up-m-close">✕</button>
+            </div>
+            <form id="up-edit-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Product code *</label><input type="text" id="up-e-code" value="${esc(p.code)}" required class="form-input" /></div>
+                <div><label class="form-label">Description *</label><input type="text" id="up-e-name" value="${esc(p.name)}" required class="form-input" /></div>
+                <div><label class="form-label">Unit (measure) *</label><input type="text" id="up-e-unit" value="${esc(p.unitMeasure || '')}" required class="form-input" /></div>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="up-e-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      document.getElementById('up-m-close').onclick = closeModal;
+      document.getElementById('up-e-cancel').onclick = closeModal;
+      document.getElementById('up-edit-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const r = await writeRow('products', 'update', {
+          product_code: document.getElementById('up-e-code').value.trim(),
+          product_name: document.getElementById('up-e-name').value.trim(),
+          unit: document.getElementById('up-e-unit').value.trim()
+        }, p.id);
+        if (r.error) return showToast('Error: ' + r.error.message);
+        await touchStamp('products', p.id);
+        closeModal(); await syncFromSupabase(); renderUserProducts();
+        if (r.dropped.length) warnDropped(r.dropped); else showToast('Product updated.');
+      };
+    }
+
+    function priceRecords(pid) {
+      return db.priceHistory.filter(h => h.productId === pid)
+        .sort((a, b) => String(b.effectiveDate).localeCompare(String(a.effectiveDate)));
+    }
+
+    async function refreshAfterPriceChange(pid) {
+      await syncFromSupabase();
+      const latest = priceRecords(pid)[0];
+      if (latest) {
+        await sb.from('products').update({ unit_price: latest.newPrice, current_price: latest.newPrice, effective_date: latest.effectiveDate }).eq('id', pid);
+        await syncFromSupabase();
+      }
+      renderUserProducts();
+      openPriceList(pid);
+    }
+
+    function openPriceList(pid) {
+      const p = db.products.find(x => x.id === pid);
+      if (!p) return;
+      const recs = priceRecords(pid);
       document.getElementById('modal-root').innerHTML = `
         <div class="modal-backdrop" onclick="this.remove()">
           <div class="modal-card" style="max-width:560px; width:95%;" onclick="event.stopPropagation()">
-            <div class="flex justify-between items-start mb-4 pb-3 border-b" style="border-color:var(--border-color);">
+            <div class="flex justify-between items-start mb-3">
               <div>
-                <h3 class="text-lg font-bold">Edit Customer — ${esc(cust.code)}</h3>
-                <p class="text-xs" style="color:var(--text-secondary);">Update only the fields you want to change.</p>
+                <h3 class="text-lg font-bold">Price History — ${esc(p.code)}</h3>
+                <p class="text-xs" style="color:var(--text-secondary);">${esc(p.name)} · Unit: ${esc(p.unitMeasure || '—')}</p>
               </div>
-              <button type="button" class="text-sm px-2 py-1" onclick="document.getElementById('modal-root').innerHTML=''">✕</button>
+              <button type="button" class="text-sm px-2 py-1" id="up-m-close">✕</button>
             </div>
-            <form id="modal-cust-edit-form">
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 mb-4">
-                <div><label class="form-label">Customer Name *</label><input type="text" id="m-cust-name" value="${esc(cust.name || '')}" required class="form-input" /></div>
-                <div><label class="form-label">Company Name</label><input type="text" id="m-cust-company" value="${esc(cust.company || '')}" class="form-input" /></div>
-                <div><label class="form-label">Email</label><input type="email" id="m-cust-email" value="${esc(cust.email || '')}" class="form-input" /></div>
-                <div><label class="form-label">Phone</label><input type="text" id="m-cust-phone" value="${esc(cust.phone || '')}" class="form-input" /></div>
-                <div class="sm:col-span-2"><label class="form-label">Street Address</label><input type="text" id="m-cust-street" value="${esc(cust.street || '')}" class="form-input" /></div>
-                <div><label class="form-label">City</label><input type="text" id="m-cust-city" value="${esc(cust.city || '')}" class="form-input" /></div>
-                <div><label class="form-label">Province / State</label><input type="text" id="m-cust-state" value="${esc(cust.state || '')}" class="form-input" /></div>
-                <div><label class="form-label">Postal Code</label><input type="text" id="m-cust-postal" value="${esc(cust.postal || '')}" class="form-input" /></div>
-                <div><label class="form-label">Notes</label><input type="text" id="m-cust-notes" value="${esc(cust.notes || '')}" class="form-input" /></div>
-              </div>
-              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
-                <button type="button" class="btn-secondary text-xs" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button>
-                <button type="submit" class="btn-primary text-xs">✓ Save Changes</button>
-              </div>
-            </form>
+            ${canAddPrice ? `<button type="button" id="up-add-price" class="btn-primary text-xs mb-3">+ Add Price</button>` : ''}
+            <div class="erp-table-wrap">
+              <table class="erp-table">
+                <thead><tr><th>EFFECTIVE DATE</th><th>UNIT PRICE</th><th>ACTIONS</th></tr></thead>
+                <tbody>
+                  ${recs.length === 0 ? `<tr><td colspan="3" class="text-center text-xs py-4">No price records yet.</td></tr>` : recs.map(h => `
+                    <tr>
+                      <td>${esc(h.effectiveDate || '—')}</td>
+                      <td class="font-bold">₱${Number(h.newPrice).toFixed(2)}</td>
+                      <td><div class="flex items-center gap-1.5">
+                        ${canEditPrice ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5 up-ph-edit" data-id="${h.id}">Edit</button>` : ''}
+                        ${canDelPrice ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5 up-ph-del" data-id="${h.id}">Delete</button>` : ''}
+                      </div></td>
+                    </tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
           </div>
-        </div>
-      `;
-
-      document.getElementById('modal-cust-edit-form').onsubmit = async (e) => {
-        e.preventDefault();
-        const updatedName = document.getElementById('m-cust-name').value.trim();
-        const { error } = await sb.from('customers').update({
-          customer_name: updatedName,
-          company_name: document.getElementById('m-cust-company').value.trim(),
-          email: document.getElementById('m-cust-email').value.trim(),
-          phone: document.getElementById('m-cust-phone').value.trim(),
-          street_address: document.getElementById('m-cust-street').value.trim(),
-          city: document.getElementById('m-cust-city').value.trim(),
-          province: document.getElementById('m-cust-state').value.trim(),
-          postal_code: document.getElementById('m-cust-postal').value.trim(),
-          notes: document.getElementById('m-cust-notes').value.trim()
-        }).eq('id', cust.id);
-
-        if (error) return showToast('Error: ' + error.message);
-        addLog('Customer updated', updatedName);
-        selectedIds = [];
-        document.getElementById('modal-root').innerHTML = '';
-        await syncFromSupabase();
-        renderCustomers();
-        showToast('Customer updated.');
-      };
-    }
-
-    function renderCustomers() {
-      const activeList = db.customers.filter(c => c.status === 'Active');
-      const deletedList = db.customers.filter(c => c.status === 'Deleted');
-      document.getElementById('tab-cust-active').textContent = `Active (${activeList.length})`;
-      document.getElementById('tab-cust-deleted').textContent = `Deleted (${deletedList.length})`;
-      document.getElementById('tab-cust-active').classList.toggle('active', tab === 'Active');
-      document.getElementById('tab-cust-deleted').classList.toggle('active', tab === 'Deleted');
-
-      const q = document.getElementById('cust-search').value.toLowerCase();
-      const base = tab === 'Active' ? activeList : deletedList;
-      const filtered = base.filter(c => c.code.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q));
-      document.getElementById('cust-table-title').textContent = tab === 'Active' ? 'Active customers' : 'Deleted customers';
-      document.getElementById('cust-count-badge').textContent = `${filtered.length} records`;
-      document.getElementById('cust-last-col').textContent = tab === 'Active' ? 'Status' : 'Deleted on';
-
-      document.getElementById('btn-cust-edit').style.display = (tab === 'Active' && hasRight('customer_mgmt', 'Edit Customer')) ? '' : 'none';
-      document.getElementById('btn-cust-delete').style.display = (tab === 'Active' && hasRight('customer_mgmt', 'Delete Customer')) ? '' : 'none';
-      document.getElementById('btn-cust-restore').style.display = (tab === 'Deleted' && hasRight('customer_mgmt', 'Restore Customer')) ? '' : 'none';
-      document.getElementById('deleted-callout').style.display = tab === 'Deleted' ? 'flex' : 'none';
-
-      const pg = paginate(filtered, currentPage);
-      document.getElementById('cust-tbody').innerHTML = pg.slice.length === 0
-        ? `<tr><td colspan="6"><div class="empty-state-box"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold mb-1">No records yet. Click Add New to get started.</div></div></td></tr>`
-        : pg.slice.map(c => `
-          <tr>
-            <td><input type="checkbox" class="cust-cb" data-id="${c.id}" ${selectedIds.includes(c.id) ? 'checked' : ''} /></td>
-            <td>${c.code}</td><td class="font-semibold">${esc(c.name)}</td><td>${esc(c.email || '—')}</td><td>${esc(c.phone || '—')}</td>
-            <td>${tab === 'Active' ? 'Active' : (c.deletedOn || 'Deleted')}</td>
-          </tr>`).join('');
-
-      document.getElementById('cust-footer-count').textContent = `${filtered.length} records`;
-      document.getElementById('cust-page-info').textContent = filtered.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('cust-prev').disabled = pg.currentPage <= 1;
-      document.getElementById('cust-next').disabled = pg.currentPage >= pg.totalPages;
-      document.getElementById('btn-cust-edit').classList.toggle('disabled-btn', selectedIds.length !== 1);
-      document.getElementById('btn-cust-delete').disabled = selectedIds.length === 0;
-      document.getElementById('btn-cust-restore').disabled = selectedIds.length === 0;
-
-      document.querySelectorAll('.cust-cb').forEach(cb => {
-        cb.onchange = (e) => {
-          selectedIds = e.target.checked ? [...selectedIds, e.target.dataset.id] : selectedIds.filter(x => x !== e.target.dataset.id);
-          renderCustomers();
-        };
+        </div>`;
+      document.getElementById('up-m-close').onclick = closeModal;
+      const addBtn = document.getElementById('up-add-price');
+      if (addBtn) addBtn.onclick = () => openPriceForm(pid, null);
+      document.querySelectorAll('.up-ph-edit').forEach(b => b.onclick = () => openPriceForm(pid, recs.find(x => x.id === b.dataset.id)));
+      document.querySelectorAll('.up-ph-del').forEach(b => b.onclick = async () => {
+        if (!(await confirmDialog({ title: 'Delete this price?', message: 'This price record will be removed from the price history.' }))) return;
+        const { error } = await sb.from('price_history').delete().eq('id', b.dataset.id);
+        if (error) return showToast(error.message);
+        await refreshAfterPriceChange(pid);
+        showToast('Price record deleted.');
       });
     }
 
-    document.getElementById('btn-cust-edit').onclick = (e) => {
-      e.preventDefault();
-      if (selectedIds.length !== 1) return;
-      const cust = db.customers.find(c => c.id === selectedIds[0]);
-      if (cust) openEditCustomerModal(cust);
-    };
-
-    document.getElementById('tab-cust-active').onclick = () => { tab = 'Active'; selectedIds = []; currentPage = 1; initShell('customers', 'Customers'); renderCustomers(); };
-    document.getElementById('tab-cust-deleted').onclick = () => { tab = 'Deleted'; selectedIds = []; currentPage = 1; initShell('deleted', 'Customers'); renderCustomers(); };
-    document.getElementById('cust-search').oninput = () => { currentPage = 1; renderCustomers(); };
-    document.getElementById('cust-prev').onclick = () => { currentPage--; renderCustomers(); };
-    document.getElementById('cust-next').onclick = () => { currentPage++; renderCustomers(); };
-    document.getElementById('btn-cust-delete').onclick = async () => {
-      const { error } = await sb.from('customers').update({ is_deleted: true }).in('id', selectedIds);
-      if (error) return showToast(error.message);
-      selectedIds = []; await syncFromSupabase(); renderCustomers(); showToast('Customer moved to Deleted.');
-    };
-    document.getElementById('btn-cust-restore').onclick = async () => {
-      const { error } = await sb.from('customers').update({ is_deleted: false }).in('id', selectedIds);
-      if (error) return showToast(error.message);
-      selectedIds = []; await syncFromSupabase(); renderCustomers(); showToast('Customer restored.');
-    };
-    renderCustomers();
-  }
-
-  // =========================================================
-  // CUSTOMER DETAILS FORM
-  // =========================================================
-  if (page === 'customer-details') {
-    initShell('customers', 'Customers');
-    document.getElementById('btn-form-active').textContent = `Active (${db.customers.filter(c => c.status === 'Active').length})`;
-    document.getElementById('btn-form-deleted').textContent = `Deleted (${db.customers.filter(c => c.status === 'Deleted').length})`;
-    document.getElementById('customer-form').onsubmit = async (e) => {
-      e.preventDefault();
-      const name = document.getElementById('cust-name').value.trim();
-      const { error } = await sb.from('customers').insert({
-        customer_name: name,
-        company_name: document.getElementById('cust-company').value.trim(),
-        email: document.getElementById('cust-email').value.trim(),
-        phone: document.getElementById('cust-phone').value.trim(),
-        street_address: document.getElementById('cust-street').value.trim(),
-        city: document.getElementById('cust-city').value.trim(),
-        province: document.getElementById('cust-state').value.trim(),
-        postal_code: document.getElementById('cust-postal').value.trim(),
-        notes: document.getElementById('cust-notes').value.trim(),
-        status: 'Active',
-        is_deleted: false
-      });
-      if (error) return showToast('Error: ' + error.message);
-      addLog('Customer saved', name);
-      window.location.href = 'customers.html';
-    };
-  }
-
-  // =========================================================
-  // PRODUCT REGISTER
-  // =========================================================
-  if (page === 'products') {
-    initShell('products', 'Products');
-    let currentPage = 1, selectedIds = [];
-
-    function openEditProductModal(prod) {
-      const origName = prod.name || '', origSku = prod.sku || '', origCat = prod.category || '';
-      const origUom = prod.unitMeasure || 'Piece (pcs)', origPrice = Number(prod.unitPrice || 0).toFixed(2);
-      const origDate = prod.effectiveDate || '', origDesc = prod.description || '';
-
+    function openPriceForm(pid, rec) {
+      const p = db.products.find(x => x.id === pid);
       document.getElementById('modal-root').innerHTML = `
         <div class="modal-backdrop" onclick="this.remove()">
-          <div class="modal-card" style="max-width:540px; width:95%;" onclick="event.stopPropagation()">
-            <div class="flex justify-between items-start mb-4 pb-3 border-b" style="border-color:var(--border-color);">
-              <div>
-                <h3 class="text-lg font-bold">Edit Product — ${esc(prod.code)}</h3>
-                <p class="text-xs" style="color:var(--text-secondary);">Update the selected product's name, price, SKU, unit measure, and effective date.</p>
-              </div>
-              <button type="button" class="text-sm px-2 py-1" onclick="document.getElementById('modal-root').innerHTML=''">✕</button>
+          <div class="modal-card" style="max-width:420px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <div><h3 class="text-lg font-bold">${rec ? 'Edit Price' : 'Add Price'} — ${esc(p.code)}</h3><p class="text-xs" style="color:var(--text-secondary);">${esc(p.name)}</p></div>
+              <button type="button" class="text-sm px-2 py-1" id="up-m-close">✕</button>
             </div>
-            <form id="modal-prod-edit-form">
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 mb-4">
-                <div><label class="form-label">Product Name *</label><input type="text" id="m-prod-name" value="${esc(origName)}" required class="form-input" /></div>
-                <div><label class="form-label">SKU</label><input type="text" id="m-prod-sku" value="${esc(origSku)}" class="form-input" /></div>
-                <div><label class="form-label">Unit Price *</label><input type="number" step="0.01" id="m-prod-price" value="${origPrice}" required class="form-input" /></div>
-                <div><label class="form-label">Unit Measure</label><select id="m-prod-uom" class="form-input">${['Piece (pcs)', 'Box', 'Set', 'Unit', 'Kilogram (kg)', 'Liter (L)'].map(u => `<option value="${u}" ${origUom === u ? 'selected' : ''}>${u}</option>`).join('')}</select></div>
-                <div><label class="form-label">Effective Date *</label><input type="date" id="m-prod-date" value="${origDate}" required class="form-input" /></div>
-                <div><label class="form-label">Category</label><input type="text" id="m-prod-cat" value="${esc(origCat)}" class="form-input" /></div>
-                <div class="sm:col-span-2"><label class="form-label">Description</label><textarea id="m-prod-desc" rows="2" class="form-input">${esc(origDesc)}</textarea></div>
+            <form id="up-price-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Effective Date *</label><input type="date" id="up-p-date" value="${rec ? esc(rec.effectiveDate) : ''}" required class="form-input" /></div>
+                <div><label class="form-label">Unit Price *</label><input type="number" step="0.01" min="0" id="up-p-price" value="${rec ? Number(rec.newPrice).toFixed(2) : ''}" required class="form-input" /></div>
               </div>
-              <div class="flex items-center justify-between pt-3 border-t" style="border-color:var(--border-color);">
-                <div class="flex gap-2">
-                  <button type="button" id="btn-m-prod-delete" class="btn-secondary text-xs" style="color:#b42318; border-color:#f3c6c2;">🗑️ Delete</button>
-                  <button type="button" id="btn-m-prod-restore" class="btn-secondary text-xs">↺ Restore</button>
-                </div>
-                <div class="flex gap-2">
-                  <button type="button" class="btn-secondary text-xs" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button>
-                  <button type="submit" class="btn-primary text-xs">✓ Save Changes</button>
-                </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="up-p-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">Save</button>
               </div>
             </form>
           </div>
-        </div>
-      `;
-
+        </div>`;
       HopeCalendar.enhance(document.getElementById('modal-root'));
-
-      document.getElementById('btn-m-prod-restore').onclick = () => {
-        document.getElementById('m-prod-name').value = origName;
-        document.getElementById('m-prod-sku').value = origSku;
-        document.getElementById('m-prod-price').value = origPrice;
-        document.getElementById('m-prod-uom').value = origUom;
-        document.getElementById('m-prod-cat').value = origCat;
-        document.getElementById('m-prod-desc').value = origDesc;
-        HopeCalendar.setISO('m-prod-date', origDate, true);
-        showToast('Restored original product values.');
-      };
-
-      document.getElementById('btn-m-prod-delete').onclick = async () => {
-        const { error } = await sb.from('products').delete().eq('id', prod.id);
-        if (error) return showToast(error.message);
-        selectedIds = [];
-        document.getElementById('modal-root').innerHTML = '';
-        await syncFromSupabase();
-        renderProducts();
-        showToast(`Deleted ${origName}.`);
-      };
-
-      document.getElementById('modal-prod-edit-form').onsubmit = async (e) => {
+      document.getElementById('up-m-close').onclick = () => openPriceList(pid);
+      document.getElementById('up-p-cancel').onclick = () => openPriceList(pid);
+      document.getElementById('up-price-form').onsubmit = async (e) => {
         e.preventDefault();
-        const newName = document.getElementById('m-prod-name').value.trim();
-        const newSku = document.getElementById('m-prod-sku').value.trim();
-        const newPrice = parseFloat(document.getElementById('m-prod-price').value) || 0;
-        const newUom = document.getElementById('m-prod-uom').value;
-        const newCat = document.getElementById('m-prod-cat').value.trim();
-        const newDesc = document.getElementById('m-prod-desc').value.trim();
-        const newDate = HopeCalendar.getISO('m-prod-date') || origDate || new Date().toISOString().split('T')[0];
-
-        const { error } = await sb.from('products').update({
-          product_name: newName, sku: newSku, unit_price: newPrice, current_price: newPrice,
-          unit: newUom, category: newCat, description: newDesc, effective_date: newDate
-        }).eq('id', prod.id);
-
-        if (error) return showToast('Error: ' + error.message);
-
-        if (Number(origPrice) !== newPrice || origDate !== newDate) {
-          await sb.from('price_history').insert({ product_id: prod.id, previous_price: Number(origPrice), new_price: newPrice, effective_date: newDate });
+        const date = HopeCalendar.getISO('up-p-date');
+        const price = parseFloat(document.getElementById('up-p-price').value);
+        if (!date || isNaN(price)) return showToast('Enter an effective date and a unit price.');
+        let error;
+        if (rec) {
+          ({ error } = await sb.from('price_history').update({ new_price: price, effective_date: date }).eq('id', rec.id));
+        } else {
+          const prev = priceRecords(pid)[0];
+          ({ error } = await sb.from('price_history').insert({ product_id: pid, previous_price: prev ? prev.newPrice : 0, new_price: price, effective_date: date }));
         }
-
-        addLog('Product updated', newName);
-        selectedIds = [];
-        document.getElementById('modal-root').innerHTML = '';
-        await syncFromSupabase();
-        renderProducts();
-        showToast('Selected product updated.');
+        if (error) return showToast(error.message);
+        await refreshAfterPriceChange(pid);
+        showToast('Price saved.');
       };
     }
 
-    function renderProducts() {
-      const q = document.getElementById('prod-search').value.toLowerCase();
-      const filtered = db.products.filter(p =>
-        p.code.toLowerCase().includes(q) || p.name.toLowerCase().includes(q) ||
-        (p.sku || '').toLowerCase().includes(q) || (p.category || '').toLowerCase().includes(q)
-      );
-
-      document.getElementById('prod-count-badge').textContent = `${filtered.length} records`;
-      const pg = paginate(filtered, currentPage);
-      document.getElementById('prod-tbody').innerHTML = pg.slice.length === 0
-        ? `<tr><td colspan="7"><div class="empty-state-box"><div class="empty-icon-box">📦</div><div class="text-xs font-semibold mb-1">No products yet. Click Add New to get started.</div></div></td></tr>`
-        : pg.slice.map(p => `
-          <tr>
-            <td><input type="checkbox" class="prod-cb" data-id="${p.id}" ${selectedIds.includes(p.id) ? 'checked' : ''} /></td>
-            <td>${p.code}</td><td class="font-semibold">${esc(p.name)}</td><td>${esc(p.sku || '—')}</td>
-            <td>${esc(p.category || '—')}</td><td>₱${Number(p.unitPrice).toFixed(2)}</td><td>${HopeCalendar.formatDisplay(p.effectiveDate) || '—'}</td>
-          </tr>`).join('');
-
-      document.getElementById('prod-footer-count').textContent = `${filtered.length} records`;
-      document.getElementById('prod-page-info').textContent = filtered.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('prod-prev').disabled = pg.currentPage <= 1;
-      document.getElementById('prod-next').disabled = pg.currentPage >= pg.totalPages;
-
-      const editBtn = document.getElementById('btn-prod-edit');
-      const delBtn = document.getElementById('btn-prod-delete');
-      editBtn.disabled = selectedIds.length !== 1;
-      delBtn.disabled = selectedIds.length === 0;
-
-      if (!hasRight('product_mgmt', 'Edit Product')) editBtn.style.display = 'none';
-      if (!hasRight('product_mgmt', 'Delete Product')) delBtn.style.display = 'none';
-
-      document.querySelectorAll('.prod-cb').forEach(cb => {
-        cb.onchange = (e) => {
-          selectedIds = e.target.checked ? [...selectedIds, e.target.dataset.id] : selectedIds.filter(x => x !== e.target.dataset.id);
-          renderProducts();
-        };
-      });
-    }
-
-    document.getElementById('btn-prod-edit').onclick = () => {
-      if (selectedIds.length !== 1) return;
-      const prod = db.products.find(p => p.id === selectedIds[0]);
-      if (prod) openEditProductModal(prod);
-    };
-
-    document.getElementById('prod-search').oninput = () => { currentPage = 1; renderProducts(); };
-    document.getElementById('prod-prev').onclick = () => { currentPage--; renderProducts(); };
-    document.getElementById('prod-next').onclick = () => { currentPage++; renderProducts(); };
-    document.getElementById('btn-prod-delete').onclick = async () => {
-      const { error } = await sb.from('products').delete().in('id', selectedIds);
-      if (error) return showToast(error.message);
-      selectedIds = []; await syncFromSupabase(); renderProducts(); showToast('Selected products deleted.');
-    };
-    renderProducts();
+    document.getElementById('up-search').oninput = () => { currentPage = 1; renderUserProducts(); };
+    document.getElementById('up-prev').onclick = () => { currentPage--; renderUserProducts(); };
+    document.getElementById('up-next').onclick = () => { currentPage++; renderUserProducts(); };
+    renderUserProducts();
   }
 
   // =========================================================
-  // PRODUCT DETAILS FORM
+  // PRODUCT MANAGEMENT — ADMIN / SUPERADMIN
+  // =========================================================
+  if (page === 'products' && db.currentRole !== 'User') {
+    initShell('products', 'Products');
+    const closeModal = () => { document.getElementById('modal-root').innerHTML = ''; };
+    const editor = () => db.userProfile?.display_name || db.currentRole;
+    let reg;
+
+    const priceRecs = (pid) => db.priceHistory.filter(h => h.productId === pid)
+      .sort((a, b) => String(b.effectiveDate).localeCompare(String(a.effectiveDate)));
+
+    async function recalcCurrentPrice(pid) {
+      await syncFromSupabase();
+      const latest = priceRecs(pid).filter(h => h.status === 'Active')[0];
+      if (latest) {
+        await sb.from('products').update({ unit_price: latest.newPrice, current_price: latest.newPrice, effective_date: latest.effectiveDate }).eq('id', pid);
+        await touchStamp('products', pid);
+        await syncFromSupabase();
+      }
+      reg.render();
+    }
+
+    function openPriceHistory(pid, filter) {
+      const p = db.products.find(x => x.id === pid);
+      if (!p) return;
+      filter = filter || 'Active';
+      const all = priceRecs(pid);
+      const recs = filter === 'All' ? all : all.filter(h => h.status === filter);
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:700px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-3">
+              <div>
+                <h3 class="text-lg font-bold">Price History — ${esc(p.code)}</h3>
+                <p class="text-xs" style="color:var(--text-secondary);">${esc(p.name)} · Unit: ${esc(p.unitMeasure || '—')}</p>
+              </div>
+              <button type="button" class="text-sm px-2 py-1" id="ph-close">✕</button>
+            </div>
+            <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+              ${pillsHtml(['Active', 'Inactive', 'All'].map(f => ({ key: f, label: f })), filter, 'data-pf')}
+              <button type="button" id="ph-add" class="btn-primary text-xs">+ Add Price</button>
+            </div>
+            <div class="erp-table-wrap"><div class="overflow-x-auto"><table class="erp-table">
+              <thead><tr><th>EFFECTIVE DATE</th><th>UNIT PRICE</th><th>STATUS</th><th>STAMP</th><th>ACTIONS</th></tr></thead>
+              <tbody>
+                ${recs.length === 0 ? `<tr><td colspan="5" class="text-center text-xs py-4">No price records.</td></tr>` : recs.map(h => `
+                  <tr class="${h.status === 'Inactive' ? 'reg-row-off' : ''}">
+                    <td>${esc(h.effectiveDate || '—')}</td>
+                    <td class="font-bold">₱${Number(h.newPrice).toFixed(2)}</td>
+                    <td>${statusBadge(h.status)}</td>
+                    <td>${stampCell(h.stampInfo)}</td>
+                    <td><div class="flex items-center gap-1.5">
+                      ${h.status === 'Active'
+                        ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-pa="edit" data-id="${h.id}">Edit</button><button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-pa="delete" data-id="${h.id}">Delete</button>`
+                        : `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-pa="restore" data-id="${h.id}">Restore</button>`}
+                    </div></td>
+                  </tr>`).join('')}
+              </tbody>
+            </table></div></div>
+          </div>
+        </div>`;
+      document.getElementById('ph-close').onclick = closeModal;
+      document.getElementById('ph-add').onclick = () => openPriceForm(pid, null, filter);
+      document.querySelectorAll('[data-pf]').forEach(b => b.onclick = () => openPriceHistory(pid, b.dataset.pf));
+      document.querySelectorAll('[data-pa]').forEach(b => b.onclick = async () => {
+        const rec = all.find(x => x.id === b.dataset.id);
+        if (!rec) return;
+        if (b.dataset.pa === 'edit') return openPriceForm(pid, rec, filter);
+        if (b.dataset.pa === 'delete') {
+          if (!(await confirmDialog({ title: 'Delete this price?', message: 'This price record will be marked Inactive.' }))) return;
+          let { error } = await sb.from('price_history').update({ status: 'Inactive' }).eq('id', rec.id);
+          if (error) ({ error } = await sb.from('price_history').delete().eq('id', rec.id));
+          if (error) return showToast('Error: ' + error.message);
+        } else {
+          const { error } = await sb.from('price_history').update({ status: 'Active' }).eq('id', rec.id);
+          if (error) return showToast('Error: ' + error.message);
+        }
+        await recalcCurrentPrice(pid);
+        openPriceHistory(pid, filter);
+      });
+    }
+
+    function openPriceForm(pid, rec, filter) {
+      const p = db.products.find(x => x.id === pid);
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:420px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <div><h3 class="text-lg font-bold">${rec ? 'Edit Price' : 'Add Price'} — ${esc(p.code)}</h3><p class="text-xs" style="color:var(--text-secondary);">${esc(p.name)}</p></div>
+              <button type="button" class="text-sm px-2 py-1" id="pf-close">✕</button>
+            </div>
+            <form id="pf-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Effective Date *</label><input type="date" id="pf-date" value="${rec ? esc(rec.effectiveDate) : ''}" required class="form-input" /></div>
+                <div><label class="form-label">Unit Price *</label><input type="number" step="0.01" min="0" id="pf-price" value="${rec ? Number(rec.newPrice).toFixed(2) : ''}" required class="form-input" /></div>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="pf-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">Save</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      HopeCalendar.enhance(document.getElementById('modal-root'));
+      document.getElementById('pf-close').onclick = () => openPriceHistory(pid, filter);
+      document.getElementById('pf-cancel').onclick = () => openPriceHistory(pid, filter);
+      document.getElementById('pf-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const date = HopeCalendar.getISO('pf-date');
+  const price = parseFloat(document.getElementById('pf-price').value);
+  if (!date || isNaN(price)) return showToast('Enter an effective date and a unit price.');
+  let error;
+  if (rec) {
+    ({ error } = await sb.from('price_history').update({ new_price: price, effective_date: date, changed_by: db.userProfile?.id || null }).eq('id', rec.id));
+  } else {
+    const prev = priceRecs(pid).filter(h => h.status === 'Active')[0];
+    ({ error } = await sb.from('price_history').insert({ product_id: pid, previous_price: prev ? prev.newPrice : 0, new_price: price, effective_date: date, changed_by: db.userProfile?.id || null }));
+  }
+  if (error) return showToast('Error: ' + error.message);
+  await recalcCurrentPrice(pid);
+  openPriceHistory(pid, filter);
+  showToast('Price saved.');
+};
+    }
+
+    reg = createRegister({
+      root: document.querySelector('main.content-area'),
+      title: 'Product Management',
+      addLabel: '+ Add Product',
+      searchPlaceholder: 'Search products...',
+      columns: ['PROD CODE', 'DESCRIPTION', 'UNIT', 'CURRENT PRICE'],
+      items: () => db.products,
+      status: (p) => p.status,
+      id: (p) => p.id,
+      searchText: (p) => `${p.code} ${p.name} ${p.sku || ''} ${p.category || ''} ${p.unitMeasure || ''}`,
+      cells: (p) => [
+        `<a href="product-details.html?id=${p.id}" class="reg-link">${esc(p.code)}</a>`,
+        `<a href="product-details.html?id=${p.id}" class="reg-link" style="font-weight:500;">${esc(p.name)}</a>`,
+        esc(p.unitMeasure || '—'),
+        p.unitPrice > 0 ? `₱${Number(p.unitPrice).toFixed(2)}` : '—'
+      ],
+      stamp: (p) => p.stampInfo,
+      actions: (p, state) => state === 'Active'
+        ? [{ act: 'prices', label: 'Prices' }, { act: 'edit', label: 'Edit' }, { act: 'delete', label: 'Delete' }]
+        : [{ act: 'restore', label: 'Restore' }],
+      onAdd: () => { window.location.href = 'product-details.html'; },
+      onAction: async (act, id) => {
+        const p = db.products.find(x => x.id === id);
+        if (!p) return;
+        if (act === 'prices') return openPriceHistory(id, 'Active');
+        if (act === 'edit') { window.location.href = `product-details.html?id=${id}`; return; }
+        if (act === 'delete') {
+          if (!(await confirmDialog({ title: 'Delete this product?', message: `${p.name} will be marked Inactive. You can restore it later.` }))) return;
+        }
+        const next = act === 'delete' ? 'Inactive' : 'Active';
+        const { error } = await sb.from('products').update({ status: next }).eq('id', id);
+        if (error) return showToast('Error: ' + error.message);
+        await touchStamp('products', id);
+        addLog(next === 'Inactive' ? 'Product deleted' : 'Product restored', p.code);
+        await syncFromSupabase(); reg.render();
+        showToast(next === 'Inactive' ? 'Product deleted.' : 'Product restored.');
+      }
+    });
+    reg.render();
+  }
+
+  // =========================================================
+  // PRODUCT DETAILS FORM (Product code, Description, Unit only)
   // =========================================================
   if (page === 'product-details') {
     initShell('products', 'Products');
-    document.getElementById('product-form').onsubmit = async (e) => {
-      e.preventDefault();
-      const name = document.getElementById('prod-name').value.trim();
-      const unitPrice = parseFloat(document.getElementById('prod-price').value) || 0;
-      const effectiveDate = HopeCalendar.getISO('prod-date') || new Date().toISOString().split('T')[0];
-
-      const { data: inserted, error } = await sb.from('products').insert({
-        product_name: name,
-        sku: document.getElementById('prod-sku').value.trim(),
-        category: document.getElementById('prod-cat').value.trim(),
-        unit: document.getElementById('prod-uom').value.trim(),
-        unit_price: unitPrice,
-        current_price: unitPrice,
-        effective_date: effectiveDate,
-        description: document.getElementById('prod-desc').value.trim(),
-        status: 'Active'
-      }).select().single();
-
-      if (error) return showToast('Error: ' + error.message);
-
-      if (inserted) {
-        await sb.from('price_history').insert({ product_id: inserted.id, previous_price: 0, new_price: unitPrice, effective_date: effectiveDate });
-      }
-      addLog('Product saved', name);
-      window.location.href = 'products.html';
-    };
-  }
-
-  // =========================================================
-  // PRICE HISTORY
-  // =========================================================
-  if (page === 'price-history') {
-    initShell('products', 'Products');
-    let currentPage = 1, selectedPhIds = [];
-    const sel = document.getElementById('ph-product-select');
-    sel.innerHTML = `<option value="">All products</option>` + db.products.map(p => `<option value="${p.id}">${esc(p.name)} (${esc(p.sku || p.code)})</option>`).join('');
-
-    function openEditPriceModal(phRecord) {
-      const prod = db.products.find(p => p.id === phRecord.productId) || {};
-      const origName = prod.name || '', origSku = prod.sku || '', origPrice = Number(phRecord.newPrice || 0).toFixed(2);
-      const origUom = prod.unitMeasure || 'Piece (pcs)', origDate = phRecord.effectiveDate || '';
-
-      document.getElementById('modal-root').innerHTML = `
-        <div class="modal-backdrop" onclick="this.remove()">
-          <div class="modal-card" style="max-width:520px; width:95%;" onclick="event.stopPropagation()">
-            <div class="flex justify-between items-start mb-4 pb-3 border-b" style="border-color:var(--border-color);">
-              <div>
-                <h3 class="text-lg font-bold">Edit Product & Price Record</h3>
-                <p class="text-xs" style="color:var(--text-secondary);">Update the selected product's information, effective date, and price record.</p>
-              </div>
-              <button type="button" class="text-sm px-2 py-1" onclick="document.getElementById('modal-root').innerHTML=''">✕</button>
-            </div>
-            <form id="modal-ph-edit-form">
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
-                <div><label class="form-label">Product Name</label><input type="text" id="m-ph-name" value="${esc(origName)}" required class="form-input" /></div>
-                <div><label class="form-label">SKU</label><input type="text" id="m-ph-sku" value="${esc(origSku)}" class="form-input" /></div>
-                <div><label class="form-label">Price</label><input type="number" step="0.01" id="m-ph-price" value="${origPrice}" required class="form-input" /></div>
-                <div><label class="form-label">Unit Measure</label><select id="m-ph-uom" class="form-input">${['Piece (pcs)', 'Box', 'Set', 'Unit', 'Kilogram (kg)', 'Liter (L)'].map(u => `<option value="${u}" ${origUom === u ? 'selected' : ''}>${u}</option>`).join('')}</select></div>
-                <div class="sm:col-span-2"><label class="form-label">Effective Date</label><input type="date" id="m-ph-date" value="${origDate}" required class="form-input" /></div>
-              </div>
-              <div class="flex items-center justify-between pt-3 border-t" style="border-color:var(--border-color);">
-                <div class="flex gap-2">
-                  <button type="button" id="btn-m-ph-delete" class="btn-secondary text-xs" style="color:#b42318; border-color:#f3c6c2;">🗑️ Delete</button>
-                  <button type="button" id="btn-m-ph-restore" class="btn-secondary text-xs">↺ Restore</button>
-                </div>
-                <div class="flex gap-2">
-                  <button type="button" class="btn-secondary text-xs" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button>
-                  <button type="submit" class="btn-primary text-xs">Save Changes</button>
-                </div>
-              </div>
-            </form>
-          </div>
-        </div>
-      `;
-
-      HopeCalendar.enhance(document.getElementById('modal-root'));
-
-      document.getElementById('btn-m-ph-restore').onclick = () => {
-        document.getElementById('m-ph-name').value = origName;
-        document.getElementById('m-ph-sku').value = origSku;
-        document.getElementById('m-ph-price').value = origPrice;
-        document.getElementById('m-ph-uom').value = origUom;
-        HopeCalendar.setISO('m-ph-date', origDate, true);
-        showToast('Fields restored to original values.');
-      };
-
-      document.getElementById('btn-m-ph-delete').onclick = async () => {
-        const { error } = await sb.from('price_history').delete().eq('id', phRecord.id);
-        if (error) return showToast(error.message);
-        selectedPhIds = [];
-        document.getElementById('modal-root').innerHTML = '';
-        await syncFromSupabase();
-        renderPH();
-        showToast('Price record deleted.');
-      };
-
-      document.getElementById('modal-ph-edit-form').onsubmit = async (e) => {
-        e.preventDefault();
-        const newName = document.getElementById('m-ph-name').value.trim();
-        const newSku = document.getElementById('m-ph-sku').value.trim();
-        const newPrice = parseFloat(document.getElementById('m-ph-price').value) || 0;
-        const newUom = document.getElementById('m-ph-uom').value;
-        const newDate = HopeCalendar.getISO('m-ph-date') || origDate;
-
-        await sb.from('price_history').update({ new_price: newPrice, effective_date: newDate }).eq('id', phRecord.id);
-        if (prod.id) {
-          await sb.from('products').update({
-            product_name: newName, sku: newSku, unit_price: newPrice, current_price: newPrice, unit: newUom, effective_date: newDate
-          }).eq('id', prod.id);
+    const pid = new URLSearchParams(window.location.search).get('id');
+    const editing = pid ? db.products.find(p => p.id === pid) : null;
+    renderFormPage({
+      title: editing ? 'Product details' : 'Add product',
+      subtitle: editing ? `${editing.code} — view and update this product. Prices are managed with the Prices button.` : 'Enter the product code, description and unit of measure. Add its price afterwards with the Prices button.',
+      backHref: 'products.html',
+      backLabel: '← Back to products',
+      submitLabel: editing ? '✓ Save changes' : '✓ Save product',
+      fields: [
+        { id: 'code', label: 'Product code', required: true, value: editing ? editing.code : '', placeholder: 'e.g. P-001' },
+        { id: 'desc', label: 'Description', required: true, value: editing ? editing.name : '', wide: true },
+        { id: 'unit', label: 'Unit (measure)', required: true, value: editing ? editing.unitMeasure : '', placeholder: 'e.g. pcs' }
+      ],
+      onSubmit: async (v) => {
+        const payload = { product_code: v.code, product_name: v.desc, unit: v.unit };
+        let r;
+        if (editing) {
+          r = await writeRow('products', 'update', payload, editing.id);
+        } else {
+          r = await writeRow('products', 'insert', { ...payload, sku: v.code, unit_price: 0, current_price: 0, status: 'Active' });
         }
-        selectedPhIds = [];
-        document.getElementById('modal-root').innerHTML = '';
-        await syncFromSupabase();
-        renderPH();
-        showToast('Product & price record updated.');
-      };
-    }
-
-    function renderPH() {
-      const pid = sel.value;
-      const from = HopeCalendar.getISO('ph-from');
-      const to = HopeCalendar.getISO('ph-to');
-      const list = db.priceHistory.filter(h => (!pid || h.productId === pid) && (!from || h.effectiveDate >= from) && (!to || h.effectiveDate <= to));
-      document.getElementById('ph-count-badge').textContent = `${list.length} records`;
-      const pg = paginate(list, currentPage);
-
-      document.getElementById('ph-tbody').innerHTML = pg.slice.length === 0
-        ? `<tr><td colspan="6"><div class="empty-state-box"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No records yet. Click Add New to get started.</div></div></td></tr>`
-        : pg.slice.map(h => {
-            const isPos = !h.change.startsWith('-');
-            return `
-              <tr>
-                <td><input type="checkbox" class="ph-row-cb" data-id="${h.id}" ${selectedPhIds.includes(h.id) ? 'checked' : ''} /></td>
-                <td>${HopeCalendar.formatDisplay(h.effectiveDate)}</td>
-                <td>₱${Number(h.prevPrice).toFixed(2)}</td>
-                <td class="font-semibold">₱${Number(h.newPrice).toFixed(2)}</td>
-                <td style="color:${isPos ? 'var(--primary)' : '#b42318'}; font-weight:600;">${esc(h.change)}</td>
-                <td>${esc(h.changedBy)}</td>
-              </tr>`;
-          }).join('');
-
-      document.getElementById('ph-footer-count').textContent = `${list.length} records`;
-      document.getElementById('ph-page-info').textContent = list.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('ph-prev').disabled = pg.currentPage <= 1;
-      document.getElementById('ph-next').disabled = pg.currentPage >= pg.totalPages;
-      document.getElementById('btn-ph-edit').disabled = selectedPhIds.length !== 1;
-
-      document.querySelectorAll('.ph-row-cb').forEach(cb => {
-        cb.onchange = (e) => { selectedPhIds = e.target.checked ? [e.target.dataset.id] : []; renderPH(); };
-      });
-    }
-
-    document.getElementById('btn-ph-edit').onclick = () => {
-      if (selectedPhIds.length !== 1) return;
-      const rec = db.priceHistory.find(x => x.id === selectedPhIds[0]);
-      if (rec) openEditPriceModal(rec);
-    };
-
-    sel.onchange = () => { currentPage = 1; selectedPhIds = []; renderPH(); };
-    document.getElementById('ph-from').onchange = () => { currentPage = 1; renderPH(); };
-    document.getElementById('ph-to').onchange = () => { currentPage = 1; renderPH(); };
-    document.getElementById('ph-prev').onclick = () => { currentPage--; renderPH(); };
-    document.getElementById('ph-next').onclick = () => { currentPage++; renderPH(); };
-    renderPH();
+        if (r.error) return showToast('Error: ' + r.error.message);
+        if (editing) await touchStamp('products', editing.id);
+        addLog(editing ? 'Product edited' : 'Product added', v.desc);
+        if (r.dropped.length) warnDropped(r.dropped); else showToast(editing ? 'Product updated.' : 'Product saved.');
+        setTimeout(() => { window.location.href = 'products.html'; }, 900);
+      }
+    });
   }
 
   // =========================================================
@@ -1816,6 +2669,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         addLog(editEmp ? 'Employee updated' : 'Employee added', `${payload.first_name} ${payload.last_name}`);
         selectedHrIds = [];
         document.getElementById('modal-root').innerHTML = '';
+        if (editEmp) await touchStamp('employees', editEmp.id);
         await syncFromSupabase(); renderHR(); showToast('Employee saved.');
       };
     }
@@ -1877,6 +2731,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (error) return showToast(error.message);
         selectedHrIds = [];
         document.getElementById('modal-root').innerHTML = '';
+        if (editJob) await touchStamp('jobs', editJob.id);
         await syncFromSupabase(); renderHR(); showToast('Job saved.');
       };
     }
@@ -1933,164 +2788,215 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (error) return showToast(error.message);
         selectedHrIds = [];
         document.getElementById('modal-root').innerHTML = '';
+        if (editDept) await touchStamp('departments', editDept.id);
         await syncFromSupabase(); renderHR(); showToast('Department saved.');
       };
     }
 
-    function renderHR() {
-      document.getElementById('tab-hr-emp').textContent = `Employees (${db.employees.length})`;
-      document.getElementById('tab-hr-job').textContent = `Jobs (${db.jobs.length})`;
-      document.getElementById('tab-hr-dept').textContent = `Departments (${db.departments.length})`;
+    const hrRoot = document.querySelector('main.content-area');
+    const isUser = db.currentRole === 'User';
+    const hrCan = (label) => !isUser || userCan('hr_mgmt', label);
+    const closeHrModal = () => { document.getElementById('modal-root').innerHTML = ''; };
+    const hrEditor = () => db.userProfile?.display_name || db.currentRole;
+    const regs = {};
 
-      ['employees', 'jobs', 'departments'].forEach(t => {
-        const btnId = `tab-hr-${t === 'employees' ? 'emp' : t === 'jobs' ? 'job' : 'dept'}`;
-        document.getElementById(btnId).classList.toggle('active', hrTab === t);
-      });
+    function hrTopHtml() {
+      return `<div class="mb-4">${pillsHtml([{ key: 'employees', label: 'Employees' }, { key: 'jobs', label: 'Jobs' }, { key: 'departments', label: 'Departments' }], hrTab, 'data-hrtab')}</div>`;
+    }
+    function hrBindTop(root) {
+      root.querySelectorAll('[data-hrtab]').forEach(b => b.onclick = () => { hrTab = b.dataset.hrtab; renderHR(); });
+    }
+    function renderHR() { (regs[hrTab] || regs.employees).render(); }
 
-      const sourceArr = hrTab === 'employees' ? db.employees : hrTab === 'jobs' ? db.jobs : db.departments;
-      const activeCount = sourceArr.filter(item => (item.status || 'Active') === 'Active').length;
-      const inactiveCount = sourceArr.filter(item => item.status === 'Inactive').length;
-
-      document.getElementById('filter-hr-active').textContent = `Active (${activeCount})`;
-      document.getElementById('filter-hr-inactive').textContent = `Inactive (${inactiveCount})`;
-      document.getElementById('filter-hr-all').textContent = `All (${sourceArr.length})`;
-
-      ['Active', 'Inactive', 'All'].forEach(st => {
-        const el = document.getElementById(`filter-hr-${st.toLowerCase()}`);
-        if (statusFilter === st) el.classList.remove('border-transparent', 'bg-transparent');
-        else el.classList.add('border-transparent', 'bg-transparent');
-      });
-
-      const addBtn = document.getElementById('btn-hr-add');
-      const editBtn = document.getElementById('btn-hr-edit');
-      const delBtn = document.getElementById('btn-hr-delete');
-      const q = document.getElementById('hr-search').value.toLowerCase();
-      const thead = document.getElementById('hr-thead');
-      const tbody = document.getElementById('hr-tbody');
-
-      const filtered = sourceArr.filter(item => {
-        const st = item.status || 'Active';
-        if (statusFilter === 'Active' && st !== 'Active') return false;
-        if (statusFilter === 'Inactive' && st !== 'Inactive') return false;
-        return JSON.stringify(item).toLowerCase().includes(q);
-      });
-
-      document.getElementById('hr-records-badge').textContent = `${filtered.length} records`;
-      const pg = paginate(filtered, currentPage);
-
-      if (hrTab === 'employees') {
-        document.getElementById('hr-section-title').textContent = 'Employees';
-        document.getElementById('hr-page-subtitle').textContent = 'Manage employee records, hiring dates, and active status.';
-        document.getElementById('hr-callout-icon').textContent = '🪪';
-        document.getElementById('hr-callout-title').textContent = 'Employee directory & status tracking';
-        document.getElementById('hr-callout-desc').textContent = 'Select a saved employee record to edit details or update status.';
-        addBtn.onclick = () => openEmployeeModal(null);
-
-        thead.innerHTML = `<tr><th style="width:36px;"><input type="checkbox" disabled /></th><th>Employee ID</th><th>Name</th><th>Gender</th><th>Birth Date</th><th>Hire Date</th><th>Status</th></tr>`;
-        tbody.innerHTML = pg.slice.length === 0
-          ? `<tr><td colspan="7"><div class="empty-state-box"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No records yet. Click Add New to get started.</div></div></td></tr>`
-          : pg.slice.map(emp => `
-            <tr>
-              <td><input type="checkbox" class="hr-row-cb" data-id="${emp.id}" ${selectedHrIds.includes(emp.id) ? 'checked' : ''} /></td>
-              <td class="font-semibold">${emp.code}</td>
-              <td class="font-semibold">${esc(emp.firstName)} ${esc(emp.lastName)}</td>
-              <td>${emp.gender || '—'}</td>
-              <td>${HopeCalendar.formatDisplay(emp.birthDate) || '—'}</td>
-              <td>${HopeCalendar.formatDisplay(emp.hireDate) || '—'}</td>
-              <td><span class="badge-count uppercase">${esc(emp.status)}</span></td>
-            </tr>`).join('');
-      } else if (hrTab === 'jobs') {
-        document.getElementById('hr-section-title').textContent = 'Jobs';
-        document.getElementById('hr-page-subtitle').textContent = 'Define jobs before assigning them to employee records.';
-        document.getElementById('hr-callout-icon').textContent = '💼';
-        document.getElementById('hr-callout-title').textContent = 'Jobs belong to your organization';
-        document.getElementById('hr-callout-desc').textContent = 'Add job titles and descriptions manually. Select a saved job to edit its details or delete it.';
-        addBtn.onclick = () => openJobModal(null);
-
-        thead.innerHTML = `<tr><th style="width:36px;"><input type="checkbox" disabled /></th><th>Job ID</th><th>Job title</th><th>Department</th><th>Description</th><th>Status</th></tr>`;
-        tbody.innerHTML = pg.slice.length === 0
-          ? `<tr><td colspan="6"><div class="empty-state-box"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No records yet. Click Add New to get started.</div></div></td></tr>`
-          : pg.slice.map(j => {
-              const dept = db.departments.find(d => d.id === j.departmentId);
-              return `
-                <tr>
-                  <td><input type="checkbox" class="hr-row-cb" data-id="${j.id}" ${selectedHrIds.includes(j.id) ? 'checked' : ''} /></td>
-                  <td class="font-semibold">${j.code}</td>
-                  <td class="font-semibold">${esc(j.title)}</td>
-                  <td>${dept ? esc(dept.name) : '—'}</td>
-                  <td>${esc(j.description)}</td>
-                  <td><span class="badge-count uppercase">${esc(j.status)}</span></td>
-                </tr>`;
-            }).join('');
-      } else {
-        document.getElementById('hr-section-title').textContent = 'Departments';
-        document.getElementById('hr-page-subtitle').textContent = 'Organize your team with a clear department register.';
-        document.getElementById('hr-callout-icon').textContent = '🗂️';
-        document.getElementById('hr-callout-title').textContent = 'Start with your organizational structure';
-        document.getElementById('hr-callout-desc').textContent = 'Add departments manually, then associate jobs and employees. Select a saved department to edit or delete it.';
-        addBtn.onclick = () => openDepartmentModal(null);
-
-        thead.innerHTML = `<tr><th style="width:36px;"><input type="checkbox" disabled /></th><th>Department ID</th><th>Department name</th><th>Description</th><th>Employees</th><th>Status</th></tr>`;
-        tbody.innerHTML = pg.slice.length === 0
-          ? `<tr><td colspan="6"><div class="empty-state-box"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No records yet. Click Add New to get started.</div></div></td></tr>`
-          : pg.slice.map(d => {
-              const empCount = db.employees.filter(e => e.departmentId === d.id).length;
-              return `
-                <tr>
-                  <td><input type="checkbox" class="hr-row-cb" data-id="${d.id}" ${selectedHrIds.includes(d.id) ? 'checked' : ''} /></td>
-                  <td class="font-semibold">${d.code}</td>
-                  <td class="font-semibold">${esc(d.name)}</td>
-                  <td>${esc(d.description || '—')}</td>
-                  <td>${empCount}</td>
-                  <td><span class="badge-count uppercase">${esc(d.status)}</span></td>
-                </tr>`;
-            }).join('');
-      }
-
-      editBtn.disabled = selectedHrIds.length !== 1;
-      delBtn.disabled = selectedHrIds.length === 0;
-
-      document.querySelectorAll('.hr-row-cb').forEach(cb => {
-        cb.onchange = (e) => {
-          selectedHrIds = e.target.checked ? [...selectedHrIds, e.target.dataset.id] : selectedHrIds.filter(x => x !== e.target.dataset.id);
-          renderHR();
-        };
-      });
-
-      editBtn.onclick = () => {
-        if (selectedHrIds.length !== 1) return;
-        const id = selectedHrIds[0];
-        if (hrTab === 'employees') openEmployeeModal(db.employees.find(x => x.id === id));
-        else if (hrTab === 'jobs') openJobModal(db.jobs.find(x => x.id === id));
-        else openDepartmentModal(db.departments.find(x => x.id === id));
-      };
-
-      delBtn.onclick = async () => {
-        if (selectedHrIds.length === 0) return;
-        const table = hrTab === 'employees' ? 'employees' : hrTab === 'jobs' ? 'jobs' : 'departments';
-        const { error } = await sb.from(table).update({ status: 'Inactive' }).in('id', selectedHrIds);
-        if (error) return showToast(error.message);
-        selectedHrIds = [];
-        await syncFromSupabase();
-        renderHR();
-        showToast('Selected record(s) marked Inactive.');
-      };
-
-      document.getElementById('hr-footer-count').textContent = `${filtered.length} records`;
-      document.getElementById('hr-page-info').textContent = filtered.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('hr-prev').disabled = pg.currentPage <= 1;
-      document.getElementById('hr-next').disabled = pg.currentPage >= pg.totalPages;
+    async function hrSetStatus(table, id, status, label) {
+      const { error } = await sb.from(table).update({ status }).eq('id', id);
+      if (error) return showToast('Error: ' + error.message);
+      await touchStamp(table, id);
+      addLog(status === 'Active' ? `${label} restored` : `${label} deleted`, id);
+      await syncFromSupabase(); renderHR();
+      showToast(status === 'Active' ? `${label} restored.` : `${label} deleted.`);
+    }
+    async function hrDelete(table, id, label, name) {
+      if (!(await confirmDialog({ title: `Delete this ${label.toLowerCase()}?`, message: `${name} will be marked Inactive. You can restore it later.` }))) return;
+      await hrSetStatus(table, id, 'Inactive', label);
     }
 
-    document.getElementById('tab-hr-emp').onclick = () => { hrTab = 'employees'; statusFilter = 'Active'; selectedHrIds = []; currentPage = 1; renderHR(); };
-    document.getElementById('tab-hr-job').onclick = () => { hrTab = 'jobs'; statusFilter = 'Active'; selectedHrIds = []; currentPage = 1; renderHR(); };
-    document.getElementById('tab-hr-dept').onclick = () => { hrTab = 'departments'; statusFilter = 'Active'; selectedHrIds = []; currentPage = 1; renderHR(); };
-    document.getElementById('filter-hr-active').onclick = () => { statusFilter = 'Active'; selectedHrIds = []; currentPage = 1; renderHR(); };
-    document.getElementById('filter-hr-inactive').onclick = () => { statusFilter = 'Inactive'; selectedHrIds = []; currentPage = 1; renderHR(); };
-    document.getElementById('filter-hr-all').onclick = () => { statusFilter = 'All'; selectedHrIds = []; currentPage = 1; renderHR(); };
-    document.getElementById('hr-search').oninput = () => { currentPage = 1; renderHR(); };
-    document.getElementById('hr-prev').onclick = () => { currentPage--; renderHR(); };
-    document.getElementById('hr-next').onclick = () => { currentPage++; renderHR(); };
+    // ---------- Employee Job History ----------
+    const historyRecs = (eid) => db.jobHistory.filter(h => h.employeeId === eid)
+      .sort((a, b) => String(b.effectiveDate).localeCompare(String(a.effectiveDate)));
+
+    function openJobHistory(eid, filter) {
+      const emp = db.employees.find(x => x.id === eid);
+      if (!emp) return;
+      filter = isUser ? 'Active' : (filter || 'Active');
+      const all = historyRecs(eid);
+      const recs = filter === 'All' ? all : all.filter(h => h.status === filter);
+      const jobLabel = (id) => { const j = db.jobs.find(x => x.id === id); return j ? `${j.code} — ${j.title}` : '—'; };
+      const deptLabel = (id, jobId) => { const d = db.departments.find(x => x.id === (id || (db.jobs.find(j => j.id === jobId) || {}).departmentId)); return d ? `${d.code} — ${d.name}` : '—'; };
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:780px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-3">
+              <div>
+                <h3 class="text-lg font-bold">Job History — ${esc(emp.code)}</h3>
+                <p class="text-xs" style="color:var(--text-secondary);">${esc(emp.firstName)} ${esc(emp.lastName)}</p>
+              </div>
+              <button type="button" class="text-sm px-2 py-1" id="jh-close">✕</button>
+            </div>
+            <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+              ${isUser ? '<span></span>' : pillsHtml(['Active', 'Inactive', 'All'].map(f => ({ key: f, label: f })), filter, 'data-jf')}
+              ${hrCan('Add Job History') ? `<button type="button" id="jh-add" class="btn-primary text-xs">+ Add History</button>` : ''}
+            </div>
+            <div class="erp-table-wrap"><div class="overflow-x-auto"><table class="erp-table">
+              <thead><tr><th>EFF DATE</th><th>JOB</th><th>DEPARTMENT</th><th>SALARY</th>${isUser ? '' : '<th>STATUS</th><th>STAMP</th>'}<th>ACTIONS</th></tr></thead>
+              <tbody>
+                ${recs.length === 0 ? `<tr><td colspan="${isUser ? 5 : 7}" class="text-center text-xs py-4">No job history records.</td></tr>` : recs.map(h => `
+                  <tr class="${h.status === 'Inactive' ? 'reg-row-off' : ''}">
+                    <td>${esc(h.effectiveDate || '—')}</td>
+                    <td>${esc(jobLabel(h.jobId))}</td>
+                    <td>${esc(deptLabel(h.departmentId, h.jobId))}</td>
+                    <td class="font-bold">₱${Number(h.salary).toLocaleString('en-US')}</td>
+                    ${isUser ? '' : `<td>${statusBadge(h.status)}</td><td>${stampCell(h.stampInfo)}</td>`}
+                    <td><div class="flex items-center gap-1.5">
+                      ${h.status === 'Active'
+                        ? `${hrCan('Edit Job History') ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-ja="edit" data-id="${h.id}">Edit</button>` : ''}${hrCan('Delete Job History') ? `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-ja="delete" data-id="${h.id}">Delete</button>` : ''}`
+                        : `<button type="button" class="btn-secondary text-[11px] py-1 px-2.5" data-ja="restore" data-id="${h.id}">Restore</button>`}
+                    </div></td>
+                  </tr>`).join('')}
+              </tbody>
+            </table></div></div>
+          </div>
+        </div>`;
+      document.getElementById('jh-close').onclick = closeHrModal;
+      const jhAdd = document.getElementById('jh-add');
+      if (jhAdd) jhAdd.onclick = () => openHistoryForm(eid, null, filter);
+      document.querySelectorAll('[data-jf]').forEach(b => b.onclick = () => openJobHistory(eid, b.dataset.jf));
+      document.querySelectorAll('[data-ja]').forEach(b => b.onclick = async () => {
+        const rec = all.find(x => x.id === b.dataset.id);
+        if (!rec) return;
+        if (b.dataset.ja === 'edit') return openHistoryForm(eid, rec, filter);
+        if (b.dataset.ja === 'delete') {
+          if (!(await confirmDialog({ title: 'Delete this history record?', message: 'This job history record will be marked Inactive.' }))) return;
+          let { error } = await sb.from('job_history').update({ status: 'Inactive' }).eq('id', rec.id);
+          if (error) ({ error } = await sb.from('job_history').delete().eq('id', rec.id));
+          if (error) return showToast('Error: ' + error.message);
+        } else {
+          const { error } = await sb.from('job_history').update({ status: 'Active' }).eq('id', rec.id);
+          if (error) return showToast('Error: ' + error.message);
+        }
+        await syncFromSupabase();
+        openJobHistory(eid, filter);
+      });
+    }
+
+    function openHistoryForm(eid, rec, filter) {
+      const emp = db.employees.find(x => x.id === eid);
+      const jobOpts = db.jobs.filter(j => j.status === 'Active' || (rec && rec.jobId === j.id)).map(j => `<option value="${j.id}" ${rec && rec.jobId === j.id ? 'selected' : ''}>${esc(j.code)} — ${esc(j.title)}</option>`).join('');
+      const deptOpts = db.departments.filter(d => d.status === 'Active' || (rec && rec.departmentId === d.id)).map(d => `<option value="${d.id}" ${rec && rec.departmentId === d.id ? 'selected' : ''}>${esc(d.code)} — ${esc(d.name)}</option>`).join('');
+      document.getElementById('modal-root').innerHTML = `
+        <div class="modal-backdrop" onclick="this.remove()">
+          <div class="modal-card" style="max-width:440px; width:95%;" onclick="event.stopPropagation()">
+            <div class="flex justify-between items-start mb-4">
+              <div><h3 class="text-lg font-bold">${rec ? 'Edit History' : 'Add History'} — ${esc(emp.code)}</h3><p class="text-xs" style="color:var(--text-secondary);">${esc(emp.firstName)} ${esc(emp.lastName)}</p></div>
+              <button type="button" class="text-sm px-2 py-1" id="hf-close">✕</button>
+            </div>
+            <form id="hf-form">
+              <div class="grid grid-cols-1 gap-3.5 mb-4">
+                <div><label class="form-label">Effective Date *</label><input type="date" id="hf-date" value="${rec ? esc(rec.effectiveDate) : ''}" required class="form-input" /></div>
+                <div><label class="form-label">Job *</label><select id="hf-job" required class="form-input"><option value="">Select job</option>${jobOpts}</select></div>
+                <div><label class="form-label">Department *</label><select id="hf-dept" required class="form-input"><option value="">Select department</option>${deptOpts}</select></div>
+                <div><label class="form-label">Salary *</label><input type="number" min="0" step="0.01" id="hf-salary" value="${rec ? Number(rec.salary) : ''}" required class="form-input" /></div>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t" style="border-color:var(--border-color);">
+                <button type="button" class="btn-secondary text-xs" id="hf-cancel">Cancel</button>
+                <button type="submit" class="btn-primary text-xs">Save</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      HopeCalendar.enhance(document.getElementById('modal-root'));
+      document.getElementById('hf-job').onchange = (e) => {
+        const j = db.jobs.find(x => x.id === e.target.value);
+        if (j && j.departmentId) document.getElementById('hf-dept').value = j.departmentId;
+      };
+      document.getElementById('hf-close').onclick = () => openJobHistory(eid, filter);
+      document.getElementById('hf-cancel').onclick = () => openJobHistory(eid, filter);
+      document.getElementById('hf-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const payload = {
+          employee_id: eid,
+          effective_date: HopeCalendar.getISO('hf-date'),
+          job_id: document.getElementById('hf-job').value,
+          department_id: document.getElementById('hf-dept').value,
+          salary: parseFloat(document.getElementById('hf-salary').value)
+        };
+        if (!payload.effective_date || !payload.job_id || !payload.department_id || isNaN(payload.salary)) return showToast('Fill in every field.');
+        const r = rec ? await writeRow('job_history', 'update', payload, rec.id) : await writeRow('job_history', 'insert', payload);
+        if (r.error) return showToast('Error: ' + r.error.message);
+        if (rec) await touchStamp('job_history', rec.id);
+        await syncFromSupabase();
+        openJobHistory(eid, filter);
+        if (r.dropped.length) warnDropped(r.dropped); else showToast('Job history saved.');
+      };
+    }
+
+    // ---------- Registers ----------
+    regs.employees = createRegister({
+      root: hrRoot, simple: isUser, canAdd: hrCan('Add Employee'), title: 'Employees', addLabel: '+ Add Employee', searchPlaceholder: 'Search employees...',
+      topHtml: hrTopHtml, bindTop: hrBindTop,
+      columns: ['EMP NO', 'LAST NAME', 'FIRST NAME', 'GENDER', 'BIRTH DATE', 'HIRE DATE', 'SEP DATE'],
+      items: () => isUser ? db.employees.filter(e => e.status === 'Active') : db.employees, status: (e) => e.status, id: (e) => e.id,
+      searchText: (e) => `${e.code} ${e.firstName} ${e.lastName} ${e.gender || ''} ${e.email || ''}`,
+      cells: (e) => [`<span class="font-bold">${esc(e.code)}</span>`, esc(e.lastName || '—'), esc(e.firstName || '—'), esc(e.gender || '—'), esc(e.birthDate || '—'), esc(e.hireDate || '—'), esc(e.sepDate || '—')],
+      stamp: (e) => e.stampInfo,
+      actions: (e, state) => state === 'Active' ? [hrCan('View Job History') && { act: 'history', label: 'History' }, hrCan('Edit Employee') && { act: 'edit', label: 'Edit' }, hrCan('Delete Employee') && { act: 'delete', label: 'Delete' }].filter(Boolean) : [{ act: 'restore', label: 'Restore' }],
+      onAdd: () => openEmployeeModal(null),
+      onAction: async (act, id) => {
+        const e = db.employees.find(x => x.id === id);
+        if (!e) return;
+        if (act === 'history') return openJobHistory(id, 'Active');
+        if (act === 'edit') return openEmployeeModal(e);
+        if (act === 'delete') return hrDelete('employees', id, 'Employee', `${e.firstName} ${e.lastName}`);
+        if (act === 'restore') return hrSetStatus('employees', id, 'Active', 'Employee');
+      }
+    });
+    regs.jobs = createRegister({
+      root: hrRoot, simple: isUser, canAdd: hrCan('Add Job'), title: 'Jobs', addLabel: '+ Add Job', searchPlaceholder: 'Search jobs...',
+      topHtml: hrTopHtml, bindTop: hrBindTop,
+      columns: ['JOB CODE', 'DESCRIPTION'],
+      items: () => isUser ? db.jobs.filter(j => j.status === 'Active') : db.jobs, status: (j) => j.status, id: (j) => j.id,
+      searchText: (j) => `${j.code} ${j.title} ${j.description || ''}`,
+      cells: (j) => [`<span class="font-bold">${esc(j.code)}</span>`, esc(j.title || '—')],
+      stamp: (j) => j.stampInfo,
+      actions: (j, state) => state === 'Active' ? [hrCan('Edit Job') && { act: 'edit', label: 'Edit' }, hrCan('Delete Job') && { act: 'delete', label: 'Delete' }].filter(Boolean) : [{ act: 'restore', label: 'Restore' }],
+      onAdd: () => openJobModal(null),
+      onAction: async (act, id) => {
+        const j = db.jobs.find(x => x.id === id);
+        if (!j) return;
+        if (act === 'edit') return openJobModal(j);
+        if (act === 'delete') return hrDelete('jobs', id, 'Job', j.title);
+        if (act === 'restore') return hrSetStatus('jobs', id, 'Active', 'Job');
+      }
+    });
+    regs.departments = createRegister({
+      root: hrRoot, simple: isUser, canAdd: hrCan('Add Department'), title: 'Departments', addLabel: '+ Add Department', searchPlaceholder: 'Search departments...',
+      topHtml: hrTopHtml, bindTop: hrBindTop,
+      columns: ['DEPT CODE', 'DEPARTMENT NAME'],
+      items: () => isUser ? db.departments.filter(d => d.status === 'Active') : db.departments, status: (d) => d.status, id: (d) => d.id,
+      searchText: (d) => `${d.code} ${d.name}`,
+      cells: (d) => [`<span class="font-bold">${esc(d.code)}</span>`, esc(d.name || '—')],
+      stamp: (d) => d.stampInfo,
+      actions: (d, state) => state === 'Active' ? [hrCan('Edit Department') && { act: 'edit', label: 'Edit' }, hrCan('Delete Department') && { act: 'delete', label: 'Delete' }].filter(Boolean) : [{ act: 'restore', label: 'Restore' }],
+      onAdd: () => openDepartmentModal(null),
+      onAction: async (act, id) => {
+        const d = db.departments.find(x => x.id === id);
+        if (!d) return;
+        if (act === 'edit') return openDepartmentModal(d);
+        if (act === 'delete') return hrDelete('departments', id, 'Department', d.name);
+        if (act === 'restore') return hrSetStatus('departments', id, 'Active', 'Department');
+      }
+    });
+    if (!regs[hrTab]) hrTab = 'employees';
     renderHR();
   }
 
@@ -2149,330 +3055,212 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // =========================================================
-  // NEW SALE FORM
-  // =========================================================
-  if (page === 'new-sale') {
-    initShell('sales', 'Sales');
-    let lineItems = [];
-    const custSel = document.getElementById('sale-customer');
-    const prodSel = document.getElementById('line-product');
-    custSel.innerHTML = `<option value="">Select customer</option>` + db.customers.filter(c => c.status === 'Active').map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
-    prodSel.innerHTML = `<option value="">Select product</option>` + db.products.map(p => `<option value="${p.id}" data-price="${p.unitPrice}">${esc(p.name)}</option>`).join('');
-
-    prodSel.onchange = () => {
-      const opt = prodSel.options[prodSel.selectedIndex];
-      if (opt && opt.dataset.price) document.getElementById('line-price').value = opt.dataset.price;
-    };
-
-    function renderLines() {
-      document.getElementById('sale-lines-badge').textContent = `${lineItems.length} records`;
-      document.getElementById('sale-lines-count').textContent = `${lineItems.length} records`;
-      document.getElementById('sale-lines-tbody').innerHTML = lineItems.length === 0
-        ? `<tr><td colspan="5"><div class="empty-state-box py-6"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No line items added yet.</div></div></td></tr>`
-        : lineItems.map(item => `<tr><td><input type="checkbox" /></td><td class="font-semibold">${esc(item.productName)}</td><td>${item.qty}</td><td>₱${Number(item.unitPrice).toFixed(2)}</td><td class="font-semibold">₱${Number(item.total).toFixed(2)}</td></tr>`).join('');
-      const grand = lineItems.reduce((sum, i) => sum + i.total, 0);
-      document.getElementById('sale-grand-total').textContent = grand.toFixed(2);
-    }
-
-    document.getElementById('btn-add-line-item').onclick = () => {
-      const productId = prodSel.value;
-      const qty = parseFloat(document.getElementById('line-qty').value);
-      const unitPrice = parseFloat(document.getElementById('line-price').value);
-      if (!productId || !qty || isNaN(unitPrice)) return showToast('Select Product, Quantity, and Unit price.');
-      const prod = db.products.find(p => p.id === productId);
-      lineItems.push({ productId, productName: prod ? prod.name : 'Product', qty, unitPrice, total: qty * unitPrice });
-      prodSel.value = ''; document.getElementById('line-qty').value = ''; document.getElementById('line-price').value = '';
-      renderLines();
-    };
-
-    document.getElementById('new-sale-form').onsubmit = async (e) => {
-      e.preventDefault();
-      const total = lineItems.reduce((sum, i) => sum + i.total, 0);
-      const { data: saleInserted, error } = await sb.from('sales').insert({
-        customer_id: custSel.value || null,
-        sale_date: HopeCalendar.getISO('sale-date') || new Date().toISOString().split('T')[0],
-        total_amount: total,
-        balance: total,
-        payment_status: 'Unpaid'
-      }).select().single();
-
-      if (error) return showToast('Error: ' + error.message);
-
-      if (saleInserted && lineItems.length > 0) {
-        await sb.from('sale_items').insert(lineItems.map(i => ({
-          sale_id: saleInserted.id,
-          product_id: i.productId,
-          quantity: i.qty,
-          unit_price: i.unitPrice,
-          line_total: i.total
-        })));
-      }
-      addLog('Sale created', `₱${total.toFixed(2)}`);
-      window.location.href = 'sales.html';
-    };
-    renderLines();
-  }
-
-  // =========================================================
-  // SALES DETAILS & REPORTS VIEW (Role-Restricted Edit)
-  // =========================================================
-  if (page === 'sales-details') {
-    initShell('reports', 'Reports');
-    const urlParams = new URLSearchParams(window.location.search);
-    const preselectedSaleId = urlParams.get('sale_id') || '';
-
-    let itemsPage = 1, payPage = 1;
-    const canEditSale = db.currentRole === 'Admin' || db.currentRole === 'Superadmin' || hasRight('sales_mgmt', 'Edit Sale');
-
-    const saleSel = document.getElementById('sd-sale-select');
-    const dateFilterEl = document.getElementById('sd-filter-date');
-    const saleDateEl = document.getElementById('sd-date-display');
-    const editSaleBtn = document.getElementById('btn-sd-edit-sale');
-
-    document.getElementById('tab-sd-records').textContent = `Sales records (${db.sales.length})`;
-    document.getElementById('tab-sd-payments').textContent = `Payments (${db.payments.length})`;
-
-    if (editSaleBtn && !canEditSale) editSaleBtn.style.display = 'none';
-
-    function populateSalesDropdown(filterDate = '') {
-      const filteredSales = filterDate ? db.sales.filter(s => s.date === filterDate) : db.sales;
-      saleSel.innerHTML = `<option value="">Select sale (${filteredSales.length})</option>` + filteredSales.map(s => {
-        const cust = db.customers.find(c => c.id === s.customerId);
-        return `<option value="${s.id}">${s.code} · ${cust ? esc(cust.name) : 'Customer'} (${HopeCalendar.formatDisplay(s.date)})</option>`;
-      }).join('');
-
-      if (preselectedSaleId && filteredSales.some(s => s.id === preselectedSaleId)) saleSel.value = preselectedSaleId;
-      else if (filteredSales.length > 0) saleSel.value = filteredSales[0].id;
-      else saleSel.value = '';
-    }
-
-    function renderSD() {
-      const sale = db.sales.find(s => s.id === saleSel.value);
-      const cust = sale ? db.customers.find(c => c.id === sale.customerId) : null;
-      document.getElementById('sd-customer-display').value = cust ? cust.name : '';
-      HopeCalendar.setISO(saleDateEl, sale ? sale.date : '', true);
-
-      if (editSaleBtn) {
-        editSaleBtn.disabled = !sale || !canEditSale;
-        editSaleBtn.style.display = canEditSale ? '' : 'none';
-      }
-
-      const items = sale ? sale.items : [];
-      const pays = sale ? db.payments.filter(p => p.saleId === sale.id) : [];
-      document.getElementById('sd-items-badge').textContent = `${items.length} records`;
-      document.getElementById('sd-pay-badge').textContent = `${pays.length} records`;
-
-      const pgItems = paginate(items, itemsPage);
-      document.getElementById('sd-items-tbody').innerHTML = pgItems.slice.length === 0
-        ? `<tr><td colspan="5"><div class="empty-state-box py-6"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No line items.</div></div></td></tr>`
-        : pgItems.slice.map(i => `<tr><td><input type="checkbox" disabled /></td><td>${esc(i.productName)}</td><td>${i.qty}</td><td>₱${Number(i.unitPrice).toFixed(2)}</td><td>₱${Number(i.total).toFixed(2)}</td></tr>`).join('');
-      document.getElementById('sd-items-count').textContent = `${items.length} records`;
-      document.getElementById('sd-items-page-info').textContent = items.length === 0 ? 'No pages' : `Page ${pgItems.currentPage} of ${pgItems.totalPages}`;
-      document.getElementById('sd-items-prev').disabled = pgItems.currentPage <= 1;
-      document.getElementById('sd-items-next').disabled = pgItems.currentPage >= pgItems.totalPages;
-
-      const pgPays = paginate(pays, payPage);
-      document.getElementById('sd-pay-tbody').innerHTML = pgPays.slice.length === 0
-        ? `<tr><td colspan="5"><div class="empty-state-box py-6"><div class="empty-icon-box">📥</div><div class="text-xs font-semibold">No payments recorded.</div></div></td></tr>`
-        : pgPays.slice.map(p => `<tr><td><input type="checkbox" disabled /></td><td>${HopeCalendar.formatDisplay(p.date)}</td><td>${esc(p.method)}</td><td>${esc(p.reference || '—')}</td><td>₱${Number(p.amount).toFixed(2)}</td></tr>`).join('');
-      document.getElementById('sd-pay-count').textContent = `${pays.length} records`;
-      document.getElementById('sd-pay-page-info').textContent = pays.length === 0 ? 'No pages' : `Page ${pgPays.currentPage} of ${pgPays.totalPages}`;
-      document.getElementById('sd-pay-prev').disabled = pgPays.currentPage <= 1;
-      document.getElementById('sd-pay-next').disabled = pgPays.currentPage >= pgPays.totalPages;
-
-      const saleTotal = sale ? sale.total : 0;
-      const paidTotal = pays.reduce((sum, p) => sum + Number(p.amount), 0);
-      document.getElementById('sd-total').textContent = saleTotal.toFixed(2);
-      document.getElementById('sd-paid').textContent = paidTotal.toFixed(2);
-      document.getElementById('sd-balance').textContent = Math.max(0, saleTotal - paidTotal).toFixed(2);
-      document.getElementById('btn-sd-add-payment').classList.toggle('disabled-btn', !sale);
-    }
-
-    if (editSaleBtn) {
-      editSaleBtn.onclick = () => {
-        const sale = db.sales.find(s => s.id === saleSel.value);
-        if (sale) {
-          openEditSaleModal(sale, () => {
-            populateSalesDropdown(HopeCalendar.getISO('sd-filter-date'));
-            saleSel.value = sale.id;
-            renderSD();
-          });
-        }
-      };
-    }
-
-    if (dateFilterEl) {
-      dateFilterEl.onchange = () => {
-        populateSalesDropdown(HopeCalendar.getISO('sd-filter-date'));
-        itemsPage = 1; payPage = 1; renderSD();
-      };
-    }
-
-    if (saleDateEl) {
-      saleDateEl.onchange = () => {
-        const d = HopeCalendar.getISO('sd-date-display');
-        HopeCalendar.setISO('sd-filter-date', d, true);
-        populateSalesDropdown(d);
-        itemsPage = 1; payPage = 1; renderSD();
-      };
-    }
-
-    saleSel.onchange = () => { itemsPage = 1; payPage = 1; renderSD(); };
-    document.getElementById('sd-items-prev').onclick = () => { itemsPage--; renderSD(); };
-    document.getElementById('sd-items-next').onclick = () => { itemsPage++; renderSD(); };
-    document.getElementById('sd-pay-prev').onclick = () => { payPage--; renderSD(); };
-    document.getElementById('sd-pay-next').onclick = () => { payPage++; renderSD(); };
-    populateSalesDropdown();
-    renderSD();
-  }
-
-  // =========================================================
-  // RECORD A PAYMENT FORM
-  // =========================================================
-  if (page === 'record-payment') {
-    initShell('sales', 'Sales');
-    const saleSel = document.getElementById('pay-sale');
-    saleSel.innerHTML = `<option value="">Select sale</option>` + db.sales.map(s => `<option value="${s.id}">${s.code} (₱${Number(s.total).toFixed(2)})</option>`).join('');
-    document.getElementById('payment-form').onsubmit = async (e) => {
-      e.preventDefault();
-      const saleId = saleSel.value;
-      const amount = parseFloat(document.getElementById('pay-amount').value);
-      const payDate = HopeCalendar.getISO('pay-date');
-      if (!payDate) return showToast('Please select a payment date.');
-
-      const { error } = await sb.from('payments').insert({
-        sale_id: saleId, amount, payment_date: payDate,
-        method: document.getElementById('pay-method').value,
-        reference: document.getElementById('pay-ref').value.trim(),
-        notes: document.getElementById('pay-notes').value.trim()
-      });
-      if (error) return showToast('Error: ' + error.message);
-
-      const sale = db.sales.find(s => s.id === saleId);
-      if (sale) {
-        const prevPaid = db.payments.filter(p => p.saleId === saleId).reduce((sum, p) => sum + p.amount, 0);
-        const newPaid = prevPaid + amount;
-        const newBal = Math.max(0, sale.total - newPaid);
-        await sb.from('sales').update({ balance: newBal, payment_status: newBal === 0 ? 'Paid' : 'Partial' }).eq('id', saleId);
-      }
-      addLog('Payment recorded', `₱${amount.toFixed(2)}`);
-      window.location.href = 'sales-details.html';
-    };
-  }
-
-  // =========================================================
-  // USER MANAGEMENT (roles-access.html)
+  // USER MANAGEMENT PAGE (Admin: Users only · Superadmin: everyone)
   // =========================================================
   if (page === 'roles-access') {
     initShell('users', 'User Management');
-    let currentPage = 1;
+    mountUserManagement(document.querySelector('main.content-area'), { heading: 'h1' });
+  }
 
-    function openUserModal(editAcc) {
-      document.getElementById('modal-root').innerHTML = `
-        <div class="modal-backdrop" onclick="this.remove()">
-          <div class="modal-card" style="max-width:480px;" onclick="event.stopPropagation()">
-            <div class="flex justify-between items-start mb-4">
-              <div><h3 class="text-lg font-bold">Edit User Role & Status</h3><p class="text-xs" style="color:var(--text-secondary);">${esc(editAcc.email)}</p></div>
-              <button class="text-sm px-2 py-1" onclick="document.getElementById('modal-root').innerHTML=''">✕</button>
-            </div>
-            <form id="modal-user-form">
-              <div class="mb-3.5"><label class="form-label">Display Name *</label><input type="text" id="m-user-name" value="${esc(editAcc.username)}" required class="form-input" /></div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 mb-5">
-                <div><label class="form-label">Role</label><select id="m-user-role" class="form-input"><option value="User" ${editAcc.role === 'User' ? 'selected' : ''}>User</option><option value="Admin" ${editAcc.role === 'Admin' ? 'selected' : ''}>Admin</option><option value="Superadmin" ${editAcc.role === 'Superadmin' ? 'selected' : ''}>Superadmin</option></select></div>
-                <div><label class="form-label">Status</label><select id="m-user-status" class="form-input"><option value="Active" ${editAcc.status === 'Active' ? 'selected' : ''}>Active</option><option value="Blocked" ${editAcc.status === 'Blocked' ? 'selected' : ''}>Blocked</option></select></div>
-              </div>
-              <div class="flex gap-2.5"><button type="submit" class="btn-primary flex-1 justify-center">Save Changes</button><button type="button" class="btn-secondary" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button></div>
-            </form>
-          </div>
-        </div>`;
-
-      document.getElementById('modal-user-form').onsubmit = async (e) => {
-        e.preventDefault();
-        const { error } = await sb.from('user_profiles').update({
-          display_name: document.getElementById('m-user-name').value.trim(),
-          role: document.getElementById('m-user-role').value,
-          status: document.getElementById('m-user-status').value
-        }).eq('id', editAcc.id);
-        if (error) return showToast(error.message);
-        document.getElementById('modal-root').innerHTML = '';
-        await syncFromSupabase(); renderUsers(); showToast('User profile updated.');
-      };
+  // =========================================================
+  // REPORTS (read-only: Print + Save as PDF)
+  // =========================================================
+  if (page === 'reports') {
+    initShell('reports', 'Reports');
+    ensureRegStyle();
+    if (!document.getElementById('hope-print-style')) {
+      const st = document.createElement('style');
+      st.id = 'hope-print-style';
+      st.textContent = `@media print {
+        aside.sidebar, header.topbar, footer.footer-bar, .no-print, .hope-loader { display: none !important; }
+        .main-wrapper { margin: 0 !important; width: 100% !important; padding: 0 !important; }
+        .content-area { padding: 0 !important; }
+        body { background: #fff !important; }
+        .erp-table-wrap { box-shadow: none !important; border: 1px solid #999 !important; }
+        .erp-table th, .erp-table td { padding: 6px 10px !important; }
+        tr { page-break-inside: avoid; }
+      }`;
+      document.head.appendChild(st);
     }
+    const root = document.querySelector('main.content-area');
+    const money = (n) => '₱' + Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const USER_REPORTS = ['Product Master List', 'Top Sales'];
+    const canSee = (label) => db.currentRole !== 'User' ? true : (USER_REPORTS.includes(label) && userCan('reports_mgmt', label));
 
-    function openUserRightsModal(acc) {
-      const savedRights = db.permissions[acc.id] || {};
-      document.getElementById('modal-root').innerHTML = `
-        <div class="modal-backdrop" onclick="this.remove()">
-          <div class="modal-card" style="max-width:620px; width:95%;" onclick="event.stopPropagation()">
-            <div class="flex justify-between items-start mb-4">
-              <div><h3 class="text-lg font-bold">Rights — ${esc(acc.username)}</h3><p class="text-xs" style="color:var(--text-secondary);">${esc(acc.email)}</p></div>
-              <button class="text-sm px-2 py-1" onclick="document.getElementById('modal-root').innerHTML=''">✕</button>
-            </div>
-            <div class="space-y-3.5 max-h-[60vh] overflow-y-auto pr-1 mb-5">
-              ${USER_RIGHTS_GROUPS.map(grp => {
-                const grpSaved = savedRights[grp.id] || {};
-                return `
-                  <div class="border rounded-lg p-3.5" style="border-color:var(--border-color); background:#fcfbf8;">
-                    <div class="font-bold text-xs mb-2">${grp.title}</div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      ${grp.items.map(item => `<label class="flex items-center gap-2 text-xs"><input type="checkbox" class="rights-item-cb" data-group="${grp.id}" data-item="${item}" ${grpSaved[item] ? 'checked' : ''} /><span>${item}</span></label>`).join('')}
-                    </div>
-                  </div>`;
-              }).join('')}
-            </div>
-            <div class="flex gap-2.5"><button type="button" id="btn-save-user-rights" class="btn-primary flex-1 justify-center">Save Rights</button><button type="button" class="btn-secondary" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button></div>
-          </div>
-        </div>`;
+    const REPORTS = [
+      { key: 'top-customers', label: 'Top Customers', title: 'Top Customers by Sales', params: true },
+      { key: 'product-list', label: 'Product Master List', title: 'Product Master List (Current Price)' },
+      { key: 'top-products', label: 'Top Products', title: 'Top Products by Sales Amount', params: true },
+      { key: 'active-employees', label: 'Active Employees', title: 'Active Employees (Not Separated)', note: 'Employees with no separation date.' },
+      { key: 'all-employees', label: 'All Employees', title: 'All Employees (Including Separated)' },
+      { key: 'job-history', label: 'Employee Job History', title: 'Employee Job History', employee: true },
+      { key: 'top-sales', label: 'Top Sales', title: 'Top Sales', params: true }
+    ].filter(r => canSee(r.label));
 
-      document.getElementById('btn-save-user-rights').onclick = async () => {
-        const matrix = {};
-        USER_RIGHTS_GROUPS.forEach(grp => {
-          matrix[grp.id] = {};
-          document.querySelectorAll(`.rights-item-cb[data-group="${grp.id}"]`).forEach(cb => {
-            matrix[grp.id][cb.dataset.item] = cb.checked;
+    if (!REPORTS.length) {
+      root.innerHTML = `<div class="empty-state-box"><div class="empty-icon-box">📊</div><div class="text-xs font-semibold">No reports have been granted to this account yet.</div></div>`;
+    } else {
+      let current = REPORTS[0].key;
+      const inputs = { from: '', to: '', topN: 10, empId: '' };
+      const inRange = (d) => (!inputs.from || (d || '') >= inputs.from) && (!inputs.to || (d || '') <= inputs.to);
+      const topN = () => Math.max(1, parseInt(inputs.topN, 10) || 10);
+      const activeSalesInRange = () => db.sales.filter(s => s.status === 'Active' && inRange(s.date));
+      const activeLines = (s) => s.items.filter(i => i.status === 'Active');
+
+      function build(key) {
+        if (key === 'top-customers') {
+          const m = new Map();
+          activeSalesInRange().forEach(s => activeLines(s).forEach(i => m.set(s.customerId, (m.get(s.customerId) || 0) + i.total)));
+          const rows = [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, topN()).map(([cid, t], i) => {
+            const c = db.customers.find(x => x.id === cid);
+            return [String(i + 1), c ? c.code : '—', c ? c.name : '—', money(t)];
           });
+          return { columns: ['RANK', 'CUST NO', 'CUSTOMER NAME', 'TOTAL SALES'], rows, weights: [1, 1.4, 4, 2], bold: [1] };
+        }
+        if (key === 'product-list') {
+          const rows = db.products.filter(p => p.status === 'Active').sort((a, b) => a.code.localeCompare(b.code))
+            .map(p => [p.code, p.name || '—', p.unitMeasure || '—', money(p.unitPrice)]);
+          return { columns: ['PROD CODE', 'DESCRIPTION', 'UNIT', 'CURRENT PRICE'], rows, weights: [1.5, 4, 1.5, 2], bold: [0] };
+        }
+        if (key === 'top-products') {
+          const m = new Map();
+          activeSalesInRange().forEach(s => activeLines(s).forEach(i => {
+            const cur = m.get(i.productId) || { qty: 0, amt: 0 };
+            cur.qty += i.qty; cur.amt += i.total; m.set(i.productId, cur);
+          }));
+          const rows = [...m.entries()].sort((a, b) => b[1].amt - a[1].amt).slice(0, topN()).map(([pid, v], i) => {
+            const p = db.products.find(x => x.id === pid);
+            return [String(i + 1), p ? p.code : '—', p ? p.name : '—', String(v.qty), money(v.amt)];
+          });
+          return { columns: ['RANK', 'PROD CODE', 'DESCRIPTION', 'QTY SOLD', 'SALES AMOUNT'], rows, weights: [1, 1.6, 4, 1.4, 2], bold: [1] };
+        }
+        if (key === 'active-employees' || key === 'all-employees') {
+          const all = key === 'all-employees';
+          const list = db.employees.filter(e => all || (e.status === 'Active' && !e.sepDate)).sort((a, b) => a.code.localeCompare(b.code));
+          const rows = list.map(e => {
+            const base = [e.code, e.lastName || '—', e.firstName || '—', e.gender || '—', e.birthDate || '—', e.hireDate || '—'];
+            return all ? [...base, e.sepDate || '—', e.status === 'Active' ? 'Active' : 'Inactive'] : base;
+          });
+          const columns = ['EMP NO', 'LAST NAME', 'FIRST NAME', 'GENDER', 'BIRTH DATE', 'HIRE DATE'];
+          return { columns: all ? [...columns, 'SEP DATE', 'STATUS'] : columns, rows, bold: [0] };
+        }
+        if (key === 'job-history') {
+          const rows = db.jobHistory.filter(h => h.employeeId === inputs.empId && h.status === 'Active')
+            .sort((a, b) => String(b.effectiveDate).localeCompare(String(a.effectiveDate)))
+            .map(h => {
+              const j = db.jobs.find(x => x.id === h.jobId), d = db.departments.find(x => x.id === h.departmentId);
+              return [h.effectiveDate || '—', j ? `${j.code} — ${j.title}` : '—', d ? `${d.code} — ${d.name}` : '—', '₱' + Number(h.salary).toLocaleString('en-US')];
+            });
+          return { columns: ['EFF DATE', 'JOB', 'DEPARTMENT', 'SALARY'], rows, weights: [1.4, 3, 3, 1.6], bold: [] };
+        }
+        // top-sales
+        const rows = activeSalesInRange().sort((a, b) => b.total - a.total).slice(0, topN()).map((s, i) => {
+          const c = db.customers.find(x => x.id === s.customerId), e = db.employees.find(x => x.id === s.employeeId);
+          return [String(i + 1), s.code, s.date || '—', c ? c.name : '—', e ? `${e.firstName} ${e.lastName}` : '—', money(s.total)];
         });
-        const { error } = await sb.from('user_profiles').update({ permissions: matrix }).eq('id', acc.id);
-        if (error) return showToast(error.message);
-        db.permissions[acc.id] = matrix;
-        document.getElementById('modal-root').innerHTML = '';
-        showToast(`Saved rights for ${acc.username}.`);
-      };
+        return { columns: ['RANK', 'TRANS NO', 'DATE', 'CUSTOMER', 'EMPLOYEE', 'TOTAL'], rows, weights: [1, 1.4, 1.6, 3.5, 3, 1.8], bold: [1] };
+      }
+
+      function printReport({ title, subtitle, columns, rows, bold }) {
+        const landscape = columns.length > 6;
+        const css = `@page{size:A4 ${landscape ? 'landscape' : 'portrait'};margin:14mm}
+          *{box-sizing:border-box} body{font-family:Arial,Helvetica,sans-serif;color:#111;margin:0}
+          h1{font-size:24px;margin:0 0 6px} .sub{font-size:12px;color:#555;margin:0 0 18px}
+          table{width:100%;border-collapse:collapse;font-size:14px}
+          th{background:#eee7d7;text-align:left;padding:12px 14px;border-bottom:2px solid #888;font-size:12px;letter-spacing:.04em}
+          td{padding:12px 14px;border-bottom:1px solid #ccc} tr{page-break-inside:avoid} thead{display:table-header-group}
+          .foot{margin-top:20px;font-size:11px;color:#666}`;
+        const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>${css}</style></head><body>
+          <h1>${esc(title)}</h1><p class="sub">${esc(subtitle)}</p>
+          <table><thead><tr>${columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+          <tbody>${rows.length ? rows.map(r => `<tr>${r.map((c, i) => `<td${(bold || []).includes(i) ? ' style="font-weight:700"' : ''}>${esc(c)}</td>`).join('')}</tr>`).join('') : `<tr><td colspan="${columns.length}">No data for this report.</td></tr>`}</tbody></table>
+          <div class="foot">Hope, Inc. ERP · ${rows.length} record(s)</div></body></html>`;
+        const frame = document.createElement('iframe');
+        frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+        document.body.appendChild(frame);
+        const d = frame.contentWindow.document;
+        d.open(); d.write(html); d.close();
+        setTimeout(() => { frame.contentWindow.focus(); frame.contentWindow.print(); setTimeout(() => frame.remove(), 1500); }, 250);
+      }
+
+      function subtitleFor(rep, shown) {
+        const parts = [];
+        if (rep.params) {
+          parts.push(`From: ${inputs.from || 'start'}  To: ${inputs.to || 'today'}  Top N: ${topN()}${shown !== undefined && shown < topN() ? ` (${shown} found)` : ''}`);
+        }
+        if (rep.employee) {
+          const e = db.employees.find(x => x.id === inputs.empId);
+          parts.push(e ? `Employee: ${e.code} ${e.firstName} ${e.lastName}` : 'Employee: none selected');
+        }
+        parts.push(`Generated ${new Date().toLocaleString()}`);
+        return parts.join('   |   ');
+      }
+
+      function renderTable() {
+        const rep = REPORTS.find(r => r.key === current);
+        const data = build(current);
+        document.getElementById('rpt-table').innerHTML = `
+          <div class="erp-table-wrap"><div class="overflow-x-auto"><table class="erp-table">
+            <thead><tr>${data.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+            <tbody>${data.rows.length === 0
+              ? `<tr><td colspan="${data.columns.length}"><div class="empty-state-box"><div class="empty-icon-box">📊</div><div class="text-xs font-semibold">${rep.employee && !inputs.empId ? 'Choose an employee to see the history.' : 'No data for this report.'}</div></div></td></tr>`
+              : data.rows.map(r => `<tr>${r.map((c, i) => `<td${(data.bold || []).includes(i) ? ' class="font-bold"' : ''}>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+          </table></div></div>
+          ${rep.params && data.rows.length > 0 && data.rows.length < topN() ? `<p class="text-xs mt-2 no-print" style="color:var(--text-secondary);">Showing ${data.rows.length} of the requested Top ${topN()}: only ${data.rows.length} ${current === 'top-customers' ? 'customers have' : current === 'top-products' ? 'products have' : 'sales match'} data in this date range.</p>` : ''}`;
+        return { rep, data };
+      }
+
+      function render() {
+        const rep = REPORTS.find(r => r.key === current);
+        root.innerHTML = `
+          <div class="no-print mb-4">${pillsHtml(REPORTS.map(r => ({ key: r.key, label: r.label })), current, 'data-rt')}</div>
+          <h2 class="text-lg font-bold mb-1">${esc(rep.title)}</h2>
+          ${rep.note ? `<p class="text-xs mb-3" style="color:var(--text-secondary);">${esc(rep.note)}</p>` : '<div class="mb-2"></div>'}
+          <div class="flex items-end justify-between gap-3 flex-wrap mb-4 no-print">
+            <div class="flex items-end gap-3 flex-wrap">
+              ${rep.params ? `
+                <div><label class="form-label">From</label><input type="date" id="rpt-from" value="${esc(inputs.from)}" class="form-input" style="width:170px;" /></div>
+                <div><label class="form-label">To</label><input type="date" id="rpt-to" value="${esc(inputs.to)}" class="form-input" style="width:170px;" /></div>
+                <div><label class="form-label">Top N</label><input type="number" min="1" id="rpt-topn" value="${inputs.topN}" class="form-input" style="width:80px;" /></div>
+                <button type="button" id="rpt-clear" class="btn-secondary text-xs">Clear dates</button>` : ''}
+              ${rep.employee ? `
+                <div><label class="form-label">Employee</label><select id="rpt-emp" class="form-input" style="min-width:260px;"><option value="">Select employee</option>
+                  ${db.employees.slice().sort((a, b) => a.code.localeCompare(b.code)).map(e => `<option value="${e.id}" ${e.id === inputs.empId ? 'selected' : ''}>${esc(e.code)} — ${esc(e.firstName)} ${esc(e.lastName)}</option>`).join('')}
+                </select></div>` : ''}
+            </div>
+            <div class="flex gap-2">
+              <button type="button" id="rpt-print" class="btn-secondary text-xs">🖨 Print</button>
+              <button type="button" id="rpt-pdf" class="btn-primary text-xs">Save as PDF</button>
+            </div>
+          </div>
+          <div id="rpt-table"></div>`;
+        HopeCalendar.enhance(root);
+        root.querySelectorAll('[data-rt]').forEach(b => b.onclick = () => { current = b.dataset.rt; render(); });
+        const bind = (id, key, fn) => { const el = document.getElementById(id); if (el) { const h = () => { inputs[key] = fn ? fn(el) : el.value; renderTable(); }; el.addEventListener('change', h); el.addEventListener('input', h); } };
+        bind('rpt-from', 'from', () => HopeCalendar.getISO('rpt-from'));
+        bind('rpt-to', 'to', () => HopeCalendar.getISO('rpt-to'));
+        bind('rpt-topn', 'topN');
+        bind('rpt-emp', 'empId');
+        const clr = document.getElementById('rpt-clear');
+        if (clr) clr.onclick = () => { inputs.from = ''; inputs.to = ''; render(); };
+        document.getElementById('rpt-print').onclick = () => {
+          const { rep: r, data } = renderTable();
+          printReport({ title: r.title, subtitle: subtitleFor(r, data.rows.length), columns: data.columns, rows: data.rows, bold: data.bold });
+        };
+        document.getElementById('rpt-pdf').onclick = () => {
+          const { rep: r, data } = renderTable();
+          const blob = buildReportPdf({ title: r.title, subtitle: subtitleFor(r, data.rows.length), columns: data.columns, rows: data.rows, weights: data.weights });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `${r.key}-${new Date().toISOString().slice(0, 10)}.pdf`;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+          addLog('Report exported', r.title);
+        };
+        renderTable();
+      }
+      render();
     }
-
-    function renderUsers() {
-      const q = document.getElementById('um-search').value.toLowerCase();
-      const visibleAccounts = db.accounts.filter(a => a.status !== 'Deleted');
-      const filtered = visibleAccounts.filter(a => (a.username || '').toLowerCase().includes(q) || (a.email || '').toLowerCase().includes(q));
-
-      document.getElementById('um-count-badge').textContent = `${filtered.length} records`;
-      const pg = paginate(filtered, currentPage);
-      document.getElementById('um-tbody').innerHTML = pg.slice.length === 0
-        ? `<tr><td colspan="5"><div class="empty-state-box"><div class="empty-icon-box">👤</div><div class="text-xs font-semibold">No registered users yet. Sign up via register.html first.</div></div></td></tr>`
-        : pg.slice.map(acc => `
-          <tr>
-            <td class="font-semibold">${esc(acc.username)}</td><td>${esc(acc.email || '—')}</td>
-            <td><span class="badge-count uppercase">${esc(acc.role)}</span></td><td><span class="badge-count">${esc(acc.status)}</span></td>
-            <td><div class="flex gap-1.5">
-              ${acc.role === 'User' ? `<button class="btn-secondary text-[11px] py-1 px-2.5 um-rights-btn" data-id="${acc.id}">Rights</button>` : ''}
-              <button class="btn-secondary text-[11px] py-1 px-2.5 um-edit-btn" data-id="${acc.id}">Edit</button>
-            </div></td>
-          </tr>`).join('');
-
-      document.getElementById('um-footer-count').textContent = `${filtered.length} records`;
-      document.getElementById('um-page-info').textContent = filtered.length === 0 ? 'No pages' : `Page ${pg.currentPage} of ${pg.totalPages}`;
-      document.getElementById('um-prev').disabled = pg.currentPage <= 1;
-      document.getElementById('um-next').disabled = pg.currentPage >= pg.totalPages;
-
-      document.querySelectorAll('.um-rights-btn').forEach(b => b.onclick = () => openUserRightsModal(db.accounts.find(a => a.id === b.dataset.id)));
-      document.querySelectorAll('.um-edit-btn').forEach(b => b.onclick = () => openUserModal(db.accounts.find(a => a.id === b.dataset.id)));
-    }
-
-    document.getElementById('btn-um-add').onclick = () => { window.location.href = 'account-details.html'; };
-    document.getElementById('um-search').oninput = () => { currentPage = 1; renderUsers(); };
-    document.getElementById('um-prev').onclick = () => { currentPage--; renderUsers(); };
-    document.getElementById('um-next').onclick = () => { currentPage++; renderUsers(); };
-    renderUsers();
   }
 
   // =========================================================
@@ -2480,25 +3268,48 @@ document.addEventListener('DOMContentLoaded', async () => {
   // =========================================================
   if (page === 'account-details') {
     initShell('users', 'User Management');
+    const roleOpts = db.currentRole === 'Admin' ? ['User'] : ['User', 'Admin', 'Superadmin'];
+    document.querySelector('main.content-area').innerHTML = `
+      <div class="flex items-start justify-between mb-6">
+        <div><div class="eyebrow">USER MANAGEMENT</div><h1 class="page-title">Add user</h1><p class="page-subtitle">The new user receives an email to set their own password.</p></div>
+        <a href="roles-access.html" class="btn-secondary">← Back to users</a>
+      </div>
+      <form id="account-form">
+        <div class="panel mb-5"><div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div><label class="form-label">First name *</label><input type="text" id="acc-fname" required class="form-input" /></div>
+          <div><label class="form-label">Last name *</label><input type="text" id="acc-lname" required class="form-input" /></div>
+          <div class="md:col-span-2"><label class="form-label">Email address *</label><input type="email" id="acc-email" required class="form-input" /></div>
+          <div><label class="form-label">Role *</label><select id="acc-role" required class="form-input">${db.currentRole === 'Admin' ? '' : '<option value="">Select role</option>'}${roleOpts.map(r => `<option value="${r}">${r}</option>`).join('')}</select></div>
+          <div><label class="form-label">Status *</label><select id="acc-status" required class="form-input"><option value="Active">Active</option><option value="Blocked">Blocked</option></select></div>
+        </div></div>
+        <div class="flex items-center justify-between pt-2">
+          <span class="text-xs" style="color:var(--text-muted);">* Required fields</span>
+          <div class="flex gap-2.5"><a href="roles-access.html" class="btn-secondary">Cancel</a><button type="submit" class="btn-primary">✓ Save user</button></div>
+        </div>
+      </form>`;
     document.getElementById('account-form').onsubmit = async (e) => {
       e.preventDefault();
-      const pwd = document.getElementById('acc-pass').value;
-      const confirmPwd = document.getElementById('acc-confirm').value;
-      if (pwd !== confirmPwd) return showToast('Passwords do not match.');
-
-      const username = document.getElementById('acc-username').value.trim();
+      const fname = document.getElementById('acc-fname').value.trim();
+      const lname = document.getElementById('acc-lname').value.trim();
       const email = document.getElementById('acc-email').value.trim();
       const role = document.getElementById('acc-role').value;
       const status = document.getElementById('acc-status').value;
-
-      const { data, error } = await sb.auth.signUp({ email, password: pwd, options: { data: { display_name: username } } });
+      if (db.currentRole === 'Admin' && role !== 'User') return showToast('Admins can only create User accounts.');
+      // A separate client keeps the current admin signed in while the new account is created.
+      const tmp = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+      const tempPwd = Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b => b.toString(36)).join('').slice(0, 14) + 'Aa1!';
+      const display = `${fname} ${lname}`;
+      const { data, error } = await tmp.auth.signUp({ email, password: tempPwd, options: { data: { display_name: display } } });
       if (error) return showToast(error.message);
-
       if (data?.user) {
-        await sb.from('user_profiles').upsert({ id: data.user.id, email, display_name: username, role, status }, { onConflict: 'id' });
+        const r = await writeRow('user_profiles', 'upsert', { id: data.user.id, email, display_name: display, first_name: fname, last_name: lname, role, status });
+        if (r.error) return showToast('Account created but the profile failed: ' + r.error.message);
+        if (r.dropped.length) warnDropped(r.dropped);
       }
-      addLog('Account created', `${username} (${role})`);
-      window.location.href = 'roles-access.html';
+      await sb.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin + window.location.pathname.replace('account-details.html', 'login.html') });
+      addLog('Account created', `${display} (${role})`);
+      showToast(`Account created. A password-setup email was sent to ${email}.`);
+      setTimeout(() => { window.location.href = 'roles-access.html'; }, 1400);
     };
   }
 
@@ -2549,4 +3360,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     renderMatrix();
   }
+
+  PageLoader.hide();
 });
