@@ -1,0 +1,11 @@
+-- 1. Idagdag ang effective_date column na hinahanap ng frontend
+ALTER TABLE public.job_history
+  ADD COLUMN IF NOT EXISTS effective_date date;
+
+-- 2. Kopyahin ang lahat ng 54 dates mula sa eff_date papunta sa effective_date
+UPDATE public.job_history
+SET effective_date = eff_date;
+
+-- 3. Siguraduhing naka-off ang RLS at i-reload ang API schema cache
+ALTER TABLE public.job_history DISABLE ROW LEVEL SECURITY;
+NOTIFY pgrst, 'reload schema';
