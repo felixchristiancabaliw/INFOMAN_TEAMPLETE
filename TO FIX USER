@@ -1,0 +1,18 @@
+
+DASHBOARD
+- Add "human resources" to quick action
+
+PRODUCT
+- ProdCode shouldn't have alphabets with number after the dash
+- Actions in each product should have a delete button
+- PRICES doesn't have "Add price" Button 
+- Price History doesn't have a edit and delete button in action 
+
+(SEE IMAGE UPLOADED)
+
+SALES
+- doesn't have " add New Sale" Button 
+- doesn't have "edit" and " delete" button in actions
+- When pressing details on action in each sale it doesn't have a "New Line button" and the Actions doesn't have edit and delete feature
+
+(SEE IMAGE UPLOADED)
